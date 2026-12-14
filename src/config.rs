@@ -915,6 +915,17 @@ pub fn build_centralized_chain_sdk_with_vault(
     )?))
 }
 
+/// Chain backend with a caller-supplied chain provider (another chain SDK).
+pub fn build_chain_mode_sdk_with_provider(
+    config: &ChainSdkConfig,
+    provider: std::sync::Arc<dyn crate::providers::ChainProvider>,
+) -> Result<Arc<crate::chain::ChainModeSdk>, ChainSdkError> {
+    let core = assemble_core(config)?;
+    Ok(Arc::new(crate::chain::ChainModeSdk::with_provider(
+        core, provider,
+    )))
+}
+
 /// Chain backend with an injected vault.
 pub fn build_chain_mode_sdk_with_vault(
     config: &ChainSdkConfig,

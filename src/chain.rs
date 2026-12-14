@@ -1,25 +1,22 @@
-//! `Chain` 后端：subxt 连接、健康检查、事件流与角色拦截。
+//! `Chain` backend: role gates and the `ChainSdk` contract over a pluggable [`ChainProvider`].
 //!
-//! # POC 范围（D-06）
+//! # POC scope (D-06)
 //!
-//! - **已实现**：连接与健康检查、finalized 区块事件流、角色门禁、`did:key`/`did:web`
-//!   解析、参与方断言签名；
-//! - **未实现**：storage 查询与 extrinsic 提交返回 [`ChainSdkError::Unsupported`]。
-//!   原因：仓库没有 identity-chain 的 pallet / 存储项元数据，且
-//!   `subxt::tx::Signer::sign` 没有 `Result`，无法透传 `UserRejected`。
-//!   写方法**仍然先执行角色门禁**，因此 S9 / S17 / S19 在 chain 模式成立。
+//! - implemented: health, finalized-block events, role gates, `did:key`/`did:web` resolution,
+//!   participant assertions;
+//! - not implemented: storage/extrinsics return [`ChainSdkError::Unsupported`] because the
+//!   repository has no identity-chain metadata.
 //!
-//! 真实链集成测试标注 `#[ignore]`，需要 `CHAIN_SDK_CHAIN_ENDPOINT`。
+//! The default provider uses subxt; another chain SDK can be injected with
+//! [`ChainModeSdk::with_provider`] / the `build_chain_mode_sdk_with_provider` builder.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use async_trait::async_trait;
-use subxt::{OnlineClient, SubstrateConfig};
-use tokio::sync::OnceCell;
 
 use crate::events::SubscriptionTable;
+use crate::providers::{ChainProvider, EventSink, default_provider, spawn_event_stream};
 use crate::role_gate::RoleGate;
 use crate::{
     AnchorRecord, AnchorType, AssertionPurpose, ChainSdk, ChainSdkError, DidDocument, DidRecord,
@@ -27,39 +24,28 @@ use crate::{
     SdkRole, Unsubscribe,
 };
 
-/// 真实 Substrate 链后端（subxt）。
+/// The `chain` mode backend: contract + role gates, transport delegated to a provider.
 pub struct ChainModeSdk {
     core: SdkCore,
-    endpoint: String,
-    client: OnceCell<OnlineClient<SubstrateConfig>>,
+    provider: Arc<dyn ChainProvider>,
     subscribers: Arc<SubscriptionTable>,
     events_started: AtomicBool,
 }
 
 impl ChainModeSdk {
     pub(crate) fn new(core: SdkCore) -> Self {
+        let provider = default_provider(&core.config.chain_endpoint);
+        Self::with_provider(core, provider)
+    }
+
+    /// Construct with a caller-supplied chain provider (another chain SDK).
+    pub(crate) fn with_provider(core: SdkCore, provider: Arc<dyn ChainProvider>) -> Self {
         Self {
-            endpoint: core.config.chain_endpoint.clone(),
             core,
-            client: OnceCell::new(),
+            provider,
             subscribers: Arc::new(SubscriptionTable::new()),
             events_started: AtomicBool::new(false),
         }
-    }
-
-    async fn client(&self) -> Result<&OnlineClient<SubstrateConfig>, ChainSdkError> {
-        self.client
-            .get_or_try_init(|| async {
-                OnlineClient::<SubstrateConfig>::from_url(&self.endpoint)
-                    .await
-                    .map_err(|error| {
-                        ChainSdkError::ChainUnavailable(format!(
-                            "connect {}: {error}",
-                            self.endpoint
-                        ))
-                    })
-            })
-            .await
     }
 
     fn storage_pending(what: &str) -> ChainSdkError {
@@ -85,49 +71,6 @@ impl RoleGate for ChainModeSdk {
     }
 }
 
-fn start_event_stream(endpoint: String, table: Arc<SubscriptionTable>) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(run_event_stream(endpoint, table));
-        return;
-    }
-    std::thread::spawn(move || {
-        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            runtime.block_on(run_event_stream(endpoint, table));
-        }
-    });
-}
-
-async fn run_event_stream(endpoint: String, table: Arc<SubscriptionTable>) {
-    loop {
-        if let Ok(client) = OnlineClient::<SubstrateConfig>::from_url(&endpoint).await {
-            if let Ok(mut blocks) = client.stream_blocks().await {
-                while let Some(block) = blocks.next().await {
-                    let Ok(block) = block else { break };
-                    let number = block.number();
-                    let Ok(at) = block.at().await else { continue };
-                    let Ok(events) = at.events().fetch().await else {
-                        continue;
-                    };
-                    for event in events.iter().flatten() {
-                        let event = EventData {
-                            event_name: event.event_name().to_string(),
-                            anchor_id: None,
-                            participant_id: None,
-                            block_number: Some(number),
-                            payload: serde_json::json!({ "pallet": event.pallet_name() }),
-                        };
-                        table.emit(&event);
-                    }
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
 #[async_trait]
 impl ChainSdk for ChainModeSdk {
     fn participant_did(&self) -> &str {
@@ -135,32 +78,11 @@ impl ChainSdk for ChainModeSdk {
     }
 
     async fn health_check(&self) -> Result<HealthStatus, ChainSdkError> {
-        match self.client().await {
-            Ok(client) => match client.at_current_block().await {
-                Ok(at) => Ok(HealthStatus {
-                    healthy: true,
-                    mode: "chain".into(),
-                    detail: self
-                        .core
-                        .config
-                        .require_finalized_node
-                        .then(|| "using finalized node".to_string()),
-                    block_number: Some(at.block_number()),
-                }),
-                Err(error) => Ok(HealthStatus {
-                    healthy: false,
-                    mode: "chain".into(),
-                    detail: Some(format!("current block: {error}")),
-                    block_number: None,
-                }),
-            },
-            Err(error) => Ok(HealthStatus {
-                healthy: false,
-                mode: "chain".into(),
-                detail: Some(error.to_string()),
-                block_number: None,
-            }),
+        let mut health = self.provider.health().await;
+        if health.healthy && self.core.config.require_finalized_node {
+            health.detail = Some("using finalized node".to_string());
         }
+        Ok(health)
     }
 
     async fn get_anchor(&self, _anchor_id: &str) -> Result<AnchorRecord, ChainSdkError> {
@@ -273,9 +195,11 @@ impl ChainSdk for ChainModeSdk {
     ) -> Result<Unsubscribe, ChainSdkError> {
         let handle = self.subscribers.register(event_name, callback);
         if !self.events_started.swap(true, Ordering::SeqCst) {
-            start_event_stream(
-                self.core.config.chain_endpoint.clone(),
-                Arc::clone(&self.subscribers),
+            spawn_event_stream(
+                Arc::clone(&self.provider),
+                EventSink {
+                    table: Arc::clone(&self.subscribers),
+                },
             );
         }
         Ok(handle)

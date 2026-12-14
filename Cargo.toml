@@ -26,8 +26,8 @@ repository = "https://github.com/metercai/chain-sdk"
 [workspace.dependencies]
 # 外部依赖：由 did-sdk 仓库发布；pin tag 保证可重现构建。
 # 本地联调可临时加 [patch] 指向 ../did-sdk（不提交）。
-keyvault-core = { git = "https://github.com/metercai/did-sdk", tag = "v0.2.1", package = "keyvault-core" }
-did-sdk = { git = "https://github.com/metercai/did-sdk", tag = "v0.2.1" }
+keyvault-core = { git = "https://github.com/metercai/did-sdk", rev = "c2c69cef10a724e391bafa7260974456f15f1959", package = "keyvault-core" }
+did-sdk = { git = "https://github.com/metercai/did-sdk", rev = "c2c69cef10a724e391bafa7260974456f15f1959" }
 
 async-trait = "0.1.91"
 async-lock = "3"
@@ -79,7 +79,7 @@ hex = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 tokio-tungstenite = { workspace = true }
-subxt = { workspace = true }
+subxt = { workspace = true, optional = true }
 dirs = { workspace = true }
 sha2 = { workspace = true }
 base64 = { workspace = true }
@@ -95,7 +95,8 @@ tokio = { workspace = true, features = ["full"] }
 tracing-subscriber = { workspace = true }
 
 [features]
-default = []
+default = ["subxt-provider"]
+subxt-provider = ["dep:subxt"]
 # 能力子集（S17）：仅做 feature 门控，避免 Verifier 拉入全量依赖。
 did-resolution = []
 vc-wallet = []

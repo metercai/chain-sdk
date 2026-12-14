@@ -37,11 +37,13 @@ pub mod canonical;
 pub mod centralized;
 pub mod chain;
 pub mod config;
+pub mod did;
 mod did_adapter;
 pub mod error;
 pub mod events;
 pub mod keys;
 pub mod mock;
+pub mod providers;
 pub mod sd;
 pub mod types;
 
@@ -57,15 +59,18 @@ pub use chain::ChainModeSdk;
 pub use config::{
     Capabilities, ChainSdkConfig, ChainSdkMode, ConfigOverrides, DidConfig, KeyVaultConfig,
     KeyVaultKeys, MockConfig, ParticipantConfig, SdkRole, build_centralized_chain_sdk,
-    build_centralized_chain_sdk_with_vault, build_chain_mode_sdk, build_chain_mode_sdk_with_vault,
-    build_chain_sdk, build_chain_sdk_with_vault, build_key_vault, build_mock_chain_sdk,
+    build_centralized_chain_sdk_with_vault, build_chain_mode_sdk,
+    build_chain_mode_sdk_with_provider, build_chain_mode_sdk_with_vault, build_chain_sdk,
+    build_chain_sdk_with_vault, build_key_vault, build_mock_chain_sdk,
     build_mock_chain_sdk_with_state, build_mock_chain_sdk_with_state_handle,
     build_mock_chain_sdk_with_state_handle_and_vault, build_mock_chain_sdk_with_vault,
     resolve_config,
 };
+pub use did::{resolve_did_key, verify_did_key_signature, verify_ed25519};
 pub use error::ChainSdkError;
 pub use events::{EventData, Unsubscribe};
 pub use mock::{FailureRule, MockChainSdk, MockState, MockStateHandle};
+pub use providers::{ChainProvider, EventSink};
 pub use sd::{
     SdDisclosure, SdExpected, SdIssueRequest, SdIssuedCredential, SdPresentation,
     SdVerificationReport, SelectiveDisclosure,
