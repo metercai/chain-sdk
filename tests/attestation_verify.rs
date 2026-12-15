@@ -1,5 +1,6 @@
 //! G8: verify chain-owner attestations against a pinned signer.
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use chain_sdk::keyvault_core::crypto::{
     ed25519::sign_with_seed, ed25519_dalek::SigningKey, encode_did_key,
 };

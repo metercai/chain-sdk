@@ -24,9 +24,9 @@ license = "Apache-2.0"
 repository = "https://github.com/metercai/chain-sdk"
 
 [workspace.dependencies]
-# M3 target: single DidSdk. Development uses the sibling did-sdk until v0.3.0 is tagged.
-did-sdk = { path = "../did-sdk" }
-keyvault-core = { path = "../did-sdk/keyvault-core", package = "keyvault-core" }
+# M3 target: single DidSdk, fixed to the released v0.3.0.
+did-sdk = { git = "https://github.com/metercai/did-sdk", tag = "v0.3.0" }
+keyvault-core = { git = "https://github.com/metercai/did-sdk", tag = "v0.3.0", package = "keyvault-core" }
 
 async-trait = "0.1.91"
 async-lock = "3"

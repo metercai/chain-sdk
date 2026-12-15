@@ -1,4 +1,5 @@
 //! M3 target wire shapes: KeyEncryption, typed subject, public payload and attested read.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use chain_sdk::{AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor};
 use serde_json::json;
