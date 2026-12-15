@@ -59,10 +59,9 @@ pub use config::{
     Capabilities, ChainSdkConfig, ChainSdkMode, ConfigOverrides, DidConfig, KeyVaultConfig,
     KeyVaultKeys, MockConfig, ParticipantConfig, SdkRole, build_centralized_chain_sdk,
     build_centralized_chain_sdk_with_vault, build_chain_sdk, build_chain_sdk_with_vault,
-    build_key_vault, build_mock_chain_sdk,
-    build_mock_chain_sdk_with_state, build_mock_chain_sdk_with_state_handle,
-    build_mock_chain_sdk_with_state_handle_and_vault, build_mock_chain_sdk_with_vault,
-    resolve_config,
+    build_key_vault, build_mock_chain_sdk, build_mock_chain_sdk_with_state,
+    build_mock_chain_sdk_with_state_handle, build_mock_chain_sdk_with_state_handle_and_vault,
+    build_mock_chain_sdk_with_vault, resolve_config,
 };
 pub use did::{resolve_did_key, verify_did_key_signature, verify_ed25519};
 pub use did_sdk;

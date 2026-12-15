@@ -136,7 +136,4 @@ async fn issuer_matrix_mock_centralized_chain() {
         .await
         .unwrap();
     assert_eq!(anchor, "anchor:http");
-
 }
-
-

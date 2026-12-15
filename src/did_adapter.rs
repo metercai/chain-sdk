@@ -66,12 +66,10 @@ impl ChainDidWebResolver {
 
     async fn fetch(&self, did: &str) -> Result<did_sdk::DidDocument, DidSdkError> {
         let url = did_web_url(did)?;
-        let response = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|error| DidSdkError::DidResolutionFailed(format!("fetch {url}: {error}")))?;
+        let response =
+            self.http.get(&url).send().await.map_err(|error| {
+                DidSdkError::DidResolutionFailed(format!("fetch {url}: {error}"))
+            })?;
         if !response.status().is_success() {
             return Err(DidSdkError::DidResolutionFailed(format!(
                 "fetch {url}: HTTP {}",
@@ -132,11 +130,10 @@ impl DidPort for DidSdkAdapter {
     }
 
     async fn resolve_did_web(&self, did: &str) -> Result<DidDocument, ChainSdkError> {
-        let document = self
-            .resolver
-            .fetch(did)
-            .await
-            .map_err(|error| ChainSdkError::InvalidArgument(format!("did:web {did}: {error}")))?;
+        let document =
+            self.resolver.fetch(did).await.map_err(|error| {
+                ChainSdkError::InvalidArgument(format!("did:web {did}: {error}"))
+            })?;
         Ok(convert_document(document))
     }
 

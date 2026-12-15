@@ -35,10 +35,7 @@ fn anchor_record_fixture_round_trips_exactly() {
         record.subject,
         Some(AnchorSubject::Email("alice@example.com".into()))
     );
-    assert_eq!(
-        record.public_payload,
-        Some(json!({"enc_pub_b64":"AAAA"}))
-    );
+    assert_eq!(record.public_payload, Some(json!({"enc_pub_b64":"AAAA"})));
     assert_eq!(serde_json::to_string(&record).unwrap(), text);
 }
 
@@ -50,7 +47,10 @@ fn attested_anchor_fixture_matches_the_canonical_signing_input() {
         "AnchorAttestation-v1\n{}\n{}\n{}",
         attested.proof.nonce, attested.proof.attested_at, attested.anchor_json
     );
-    assert_eq!(input, include_str!("fixtures/m3/attested_anchor_input.txt").trim_end());
+    assert_eq!(
+        input,
+        include_str!("fixtures/m3/attested_anchor_input.txt").trim_end()
+    );
 }
 
 #[test]
