@@ -1,0 +1,82 @@
+//! M3 scoped anchor creation retains subject/public_payload in the mock backend.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use chain_sdk::config::{
+    ChainSdkConfig, ChainSdkMode, DidConfig, KeyVaultConfig, ParticipantConfig, SdkRole,
+};
+use chain_sdk::{
+    AnchorCreateOptions, AnchorSubject, AnchorType, ChainSdk, MockState,
+    build_mock_chain_sdk_with_state,
+};
+use serde_json::json;
+
+fn temp_vc_path() -> std::path::PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    std::env::temp_dir().join(format!("chain-sdk-vc-{}-{seq}", std::process::id()))
+}
+
+fn issuer_config() -> ChainSdkConfig {
+    ChainSdkConfig {
+        mode: ChainSdkMode::Mock,
+        role: SdkRole::Issuer,
+        participant_id: 4,
+        participant: ParticipantConfig {
+            controller_did: "did:web:mail.example.com:issuer".into(),
+        },
+        did: DidConfig {
+            vc_storage_path: temp_vc_path(),
+        },
+        key_vault: KeyVaultConfig {
+            scheme: "memory-keystore".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn fixture_state() -> MockState {
+    let mut state = MockState::from_json_str(include_str!("fixtures/mock_state.json")).unwrap();
+    state
+        .registered_anchor_types
+        .insert(AnchorType::KeyEncryption);
+    state
+}
+
+#[tokio::test]
+async fn scoped_create_persists_subject_and_public_payload() {
+    let sdk = build_mock_chain_sdk_with_state(&issuer_config(), fixture_state()).unwrap();
+    let anchor_id = sdk
+        .create_anchor_with_options(
+            AnchorType::KeyEncryption,
+            "blake2b:abc",
+            0,
+            AnchorCreateOptions {
+                subject: Some(AnchorSubject::Email("alice@example.com".into())),
+                public_payload: Some(json!({"enc_pub_b64": "AAAA"})),
+            },
+        )
+        .await
+        .unwrap();
+
+    let record = sdk.get_anchor(&anchor_id).await.unwrap();
+    assert_eq!(record.anchor_type, AnchorType::KeyEncryption);
+    assert_eq!(
+        record.subject,
+        Some(AnchorSubject::Email("alice@example.com".into()))
+    );
+    assert_eq!(record.public_payload, Some(json!({"enc_pub_b64": "AAAA"})));
+}
+
+#[tokio::test]
+async fn legacy_create_still_omits_optional_fields() {
+    let sdk = build_mock_chain_sdk_with_state(&issuer_config(), fixture_state()).unwrap();
+    let anchor_id = sdk
+        .create_anchor(AnchorType::EmailBinding, "blake2b:def", 0)
+        .await
+        .unwrap();
+    let record = sdk.get_anchor(&anchor_id).await.unwrap();
+    assert_eq!(record.subject, None);
+    assert_eq!(record.public_payload, None);
+}

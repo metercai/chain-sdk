@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 use crate::events::SubscriptionTable;
 use crate::role_gate::RoleGate;
 use crate::{
-    AnchorRecord, AnchorType, AssertionPurpose, ChainSdk, ChainSdkError, DidDocument, DidRecord,
-    Ed25519PublicKey, Ed25519Signature, EventData, HealthStatus, ParticipantRecord, SdkCore,
-    SdkRole, Unsubscribe,
+    AnchorCreateOptions, AnchorRecord, AnchorType, AssertionPurpose, AttestedAnchor, ChainSdk,
+    ChainSdkError, DidDocument, DidRecord, Ed25519PublicKey, Ed25519Signature, EventData,
+    HealthStatus, ParticipantRecord, SdkCore, SdkRole, Unsubscribe,
 };
 
 #[derive(Debug, Clone)]
@@ -182,6 +182,10 @@ struct CreateAnchorBody<'a> {
     anchor_type: &'a AnchorType,
     payload_hash: &'a str,
     valid_until: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<&'a crate::AnchorSubject>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_payload: Option<&'a serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -488,17 +492,51 @@ impl ChainSdk for CentralizedChainSdk {
         port.resolve_did_web(did).await
     }
 
+    async fn get_anchor_attested(
+        &self,
+        anchor_id: &str,
+        nonce: &str,
+    ) -> Result<AttestedAnchor, ChainSdkError> {
+        let mut url = self.url(&["anchors", anchor_id, "attested"])?;
+        url.query_pairs_mut().append_pair("nonce", nonce);
+        let attested = self
+            .fetch_required::<AttestedAnchor>(url, "get_anchor_attested")
+            .await?;
+        if let Some(trust_root) = self.core.config.attestation_trust_root.as_deref() {
+            crate::verify_attested_anchor(&attested, anchor_id, nonce, trust_root)?;
+        }
+        Ok(attested)
+    }
+
     async fn create_anchor(
         &self,
         anchor_type: AnchorType,
         payload_hash: &str,
         valid_until: u64,
     ) -> Result<String, ChainSdkError> {
+        self.create_anchor_with_options(
+            anchor_type,
+            payload_hash,
+            valid_until,
+            AnchorCreateOptions::default(),
+        )
+        .await
+    }
+
+    async fn create_anchor_with_options(
+        &self,
+        anchor_type: AnchorType,
+        payload_hash: &str,
+        valid_until: u64,
+        options: AnchorCreateOptions,
+    ) -> Result<String, ChainSdkError> {
         self.ensure_issuer()?;
         let body = CreateAnchorBody {
             anchor_type: &anchor_type,
             payload_hash,
             valid_until,
+            subject: options.subject.as_ref(),
+            public_payload: options.public_payload.as_ref(),
         };
         let response = self
             .signed_post("create_anchor", &["anchors"], &body)

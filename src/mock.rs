@@ -20,9 +20,9 @@ use serde::{Deserialize, Serialize};
 use crate::events::SubscriptionTable;
 use crate::role_gate::RoleGate;
 use crate::{
-    AnchorRecord, AnchorType, AssertionPurpose, ChainSdk, ChainSdkError, DidDocument, DidRecord,
-    Ed25519PublicKey, Ed25519Signature, EventData, HealthStatus, ParticipantRecord, SdkCore,
-    SdkRole, Unsubscribe,
+    AnchorCreateOptions, AnchorRecord, AnchorType, AssertionPurpose, AttestedAnchor, ChainSdk,
+    ChainSdkError, DidDocument, DidRecord, Ed25519PublicKey, Ed25519Signature, EventData,
+    HealthStatus, ParticipantRecord, SdkCore, SdkRole, Unsubscribe,
 };
 
 /// Mock 后端的进程内状态。
@@ -434,14 +434,42 @@ impl ChainSdk for MockChainSdk {
         port.resolve_did_web(did).await
     }
 
+    async fn get_anchor_attested(
+        &self,
+        _anchor_id: &str,
+        _nonce: &str,
+    ) -> Result<AttestedAnchor, ChainSdkError> {
+        Err(ChainSdkError::Unsupported(
+            "get_anchor_attested is not supported by the mock backend".into(),
+        ))
+    }
+
     async fn create_anchor(
         &self,
         anchor_type: AnchorType,
         payload_hash: &str,
         valid_until: u64,
     ) -> Result<String, ChainSdkError> {
+        self.create_anchor_with_options(
+            anchor_type,
+            payload_hash,
+            valid_until,
+            AnchorCreateOptions::default(),
+        )
+        .await
+    }
+
+    async fn create_anchor_with_options(
+        &self,
+        anchor_type: AnchorType,
+        payload_hash: &str,
+        valid_until: u64,
+        options: AnchorCreateOptions,
+    ) -> Result<String, ChainSdkError> {
         self.ensure_issuer()?;
         self.check_failure("create_anchor").await?;
+        let subject = options.subject.clone();
+        let public_payload = options.public_payload.clone();
 
         let anchor_id = {
             let mut state = self.state.write().await;
@@ -460,6 +488,8 @@ impl ChainSdk for MockChainSdk {
                 revoked: false,
                 created_at: state.current_time,
                 valid_until,
+                subject: subject.clone(),
+                public_payload: public_payload.clone(),
             };
             state.anchors.insert(anchor_id.clone(), record);
             anchor_id
@@ -474,6 +504,8 @@ impl ChainSdk for MockChainSdk {
                 "anchor_type": anchor_type,
                 "payload_hash": payload_hash,
                 "valid_until": valid_until,
+                "subject": subject,
+                "public_payload": public_payload,
             }),
         )
         .await;

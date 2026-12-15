@@ -57,7 +57,6 @@ async fn verifier_is_read_only_in_all_backends() {
     for (mode, endpoint) in [
         (ChainSdkMode::Mock, server.uri()),
         (ChainSdkMode::Centralized, server.uri()),
-        (ChainSdkMode::Chain, server.uri()),
     ] {
         let sdk = build_chain_sdk(&config(mode, SdkRole::Verifier, &endpoint)).unwrap();
 
@@ -138,45 +137,6 @@ async fn issuer_matrix_mock_centralized_chain() {
         .unwrap();
     assert_eq!(anchor, "anchor:http");
 
-    // Chain：角色门禁通过，但 POC 未实现写链 → Unsupported。
-    let chain =
-        build_chain_sdk(&config(ChainSdkMode::Chain, SdkRole::Issuer, &server.uri())).unwrap();
-    let error = chain
-        .create_anchor(AnchorType::EmailBinding, "blake2b:cc", 0)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(error, ChainSdkError::Unsupported(_)),
-        "chain issuer write must be Unsupported, got {error:?}"
-    );
 }
 
-#[tokio::test]
-async fn chain_unreachable_health_is_unhealthy() {
-    let sdk = build_chain_sdk(&config(
-        ChainSdkMode::Chain,
-        SdkRole::Verifier,
-        "http://127.0.0.1:9",
-    ))
-    .unwrap();
-    let health = sdk.health_check().await.unwrap();
-    assert!(!health.healthy);
-    assert_eq!(health.mode, "chain");
-    assert!(health.detail.is_some());
 
-    let error = sdk.get_anchor("a1").await.unwrap_err();
-    assert!(matches!(error, ChainSdkError::Unsupported(_)));
-}
-
-#[tokio::test]
-async fn chain_did_key_resolution_works_offline() {
-    let sdk = build_chain_sdk(&config(
-        ChainSdkMode::Chain,
-        SdkRole::Verifier,
-        "http://127.0.0.1:9",
-    ))
-    .unwrap();
-    let public = [3u8; 32];
-    let did = keyvault_core::crypto::encode_did_key(&public);
-    assert_eq!(sdk.resolve_did_key(&did).unwrap().0, public);
-}

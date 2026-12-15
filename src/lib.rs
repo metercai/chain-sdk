@@ -22,7 +22,7 @@
 //!
 //! # 职责边界
 //!
-//! - **VC 存储不在本 crate**：由 `did-sdk<Server>` 持有侧管理（S17）；
+//! - **VC 存储不在本 crate**：由单一 did-sdk base 持有侧管理（S17）；
 //! - **治理接口不在本 crate**：`register_participant` / `deactivate_participant` /
 //!   `update_operator` / `register_anchor_type` / `submit_delegated_anchor`
 //!   属于 `chain-owner-sdk`（S18）；
@@ -33,9 +33,9 @@
 //! 本提交是**初始化骨架**：公开契约已冻结，后端实现与测试按
 //! `docs/ChainSdk-Interface-Contract.md`。
 
-pub mod canonical;
+pub mod attestation;
+mod canonical;
 pub mod centralized;
-pub mod chain;
 pub mod config;
 pub mod did;
 mod did_adapter;
@@ -43,7 +43,6 @@ pub mod error;
 pub mod events;
 pub mod keys;
 pub mod mock;
-pub mod providers;
 pub mod sd;
 pub mod types;
 
@@ -53,32 +52,32 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+pub use attestation::verify_attested_anchor;
 pub use canonical::canonical_json;
 pub use centralized::CentralizedChainSdk;
-pub use chain::ChainModeSdk;
 pub use config::{
     Capabilities, ChainSdkConfig, ChainSdkMode, ConfigOverrides, DidConfig, KeyVaultConfig,
     KeyVaultKeys, MockConfig, ParticipantConfig, SdkRole, build_centralized_chain_sdk,
-    build_centralized_chain_sdk_with_vault, build_chain_mode_sdk,
-    build_chain_mode_sdk_with_provider, build_chain_mode_sdk_with_vault, build_chain_sdk,
-    build_chain_sdk_with_vault, build_key_vault, build_mock_chain_sdk,
+    build_centralized_chain_sdk_with_vault, build_chain_sdk, build_chain_sdk_with_vault,
+    build_key_vault, build_mock_chain_sdk,
     build_mock_chain_sdk_with_state, build_mock_chain_sdk_with_state_handle,
     build_mock_chain_sdk_with_state_handle_and_vault, build_mock_chain_sdk_with_vault,
     resolve_config,
 };
 pub use did::{resolve_did_key, verify_did_key_signature, verify_ed25519};
+pub use did_sdk;
 pub use error::ChainSdkError;
 pub use events::{EventData, Unsubscribe};
+pub use keyvault_core;
 pub use mock::{FailureRule, MockChainSdk, MockState, MockStateHandle};
-pub use providers::{ChainProvider, EventSink};
 pub use sd::{
     SdDisclosure, SdExpected, SdIssueRequest, SdIssuedCredential, SdPresentation,
     SdVerificationReport, SelectiveDisclosure,
 };
 pub use types::{
-    AnchorRecord, AnchorType, AssertionPurpose, BusinessType, ChainRole, DidDocument, DidRecord,
-    Ed25519PublicKey, Ed25519Signature, HealthStatus, ParticipantRecord, Sr25519Signature,
-    VerificationMethod,
+    AnchorCreateOptions, AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AssertionPurpose,
+    AttestedAnchor, BusinessType, ChainRole, DidDocument, DidRecord, Ed25519PublicKey,
+    Ed25519Signature, HealthStatus, ParticipantRecord, Sr25519Signature, VerificationMethod,
 };
 
 /// 三个后端共享的构造状态。
@@ -156,6 +155,13 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
     /// 按 `anchor_id` 查询锚定记录。
     async fn get_anchor(&self, anchor_id: &str) -> Result<AnchorRecord, ChainSdkError>;
 
+    /// G8：按 `anchor_id` 获取带 nonce 的 chain-owner attestation。
+    async fn get_anchor_attested(
+        &self,
+        anchor_id: &str,
+        nonce: &str,
+    ) -> Result<AttestedAnchor, ChainSdkError>;
+
     /// 列出锚定记录，可按锚定类型与提交者过滤。
     async fn list_anchors(
         &self,
@@ -201,6 +207,15 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
         anchor_type: AnchorType,
         payload_hash: &str,
         valid_until: u64,
+    ) -> Result<String, ChainSdkError>;
+
+    /// 按 M3 scoped create path 创建锚定，携带可选 subject/public_payload。
+    async fn create_anchor_with_options(
+        &self,
+        anchor_type: AnchorType,
+        payload_hash: &str,
+        valid_until: u64,
+        options: AnchorCreateOptions,
     ) -> Result<String, ChainSdkError>;
 
     /// 撤销锚定。已撤销返回 [`ChainSdkError::AnchorRevoked`]。

@@ -65,6 +65,56 @@ pub enum BusinessType {
     Delegation,
 }
 
+/// Typed anchor subject (G9).
+///
+/// Wire shape: `{"kind":"Email","value":"..."}` or `{"kind":"Domain","value":"..."}`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value")]
+pub enum AnchorSubject {
+    /// Email subject for EmailBinding / KeyEncryption.
+    Email(String),
+    /// Domain subject for DomainControl.
+    Domain(String),
+}
+
+/// Chain-owner anchor read proof (G8 target shape).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorProof {
+    /// Proof format version (currently 1).
+    pub version: u8,
+    /// Fresh base64url nonce supplied by the SDK.
+    pub nonce: String,
+    /// Unix seconds when the proof was produced.
+    pub attested_at: u64,
+    /// Attestation signer DID (did:key).
+    pub signer: String,
+    /// Lowercase hex Ed25519 signature.
+    pub signature: String,
+}
+
+/// Optional scoped-anchor create options.
+///
+/// The legacy `create_anchor` path uses defaults; M3 clients use
+/// `create_anchor_with_options` to supply the G9 subject and public payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorCreateOptions {
+    /// Typed G9 subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<AnchorSubject>,
+    /// Optional public payload (for example KeyEncryption `enc_pub_b64`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_payload: Option<serde_json::Value>,
+}
+
+/// Attested anchor response; `anchor_json` is the exact UTF-8 anchor JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestedAnchor {
+    /// Canonical anchor JSON bytes as text.
+    pub anchor_json: String,
+    /// Chain-owner proof over nonce/attested_at/anchor_json.
+    pub proof: AnchorProof,
+}
+
 /// 锚定记录。
 ///
 /// - `issuer_did`：语义签发者 = **信任链根**（S16）；委托锚定时仍是被代理方；
@@ -90,6 +140,12 @@ pub struct AnchorRecord {
     pub created_at: u64,
     /// 有效期（Unix 秒）；`0` 表示永久。
     pub valid_until: u64,
+    /// Optional typed subject (G9); required by the M3 scoped create path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<AnchorSubject>,
+    /// Optional public payload (for example KeyEncryption `enc_pub_b64`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_payload: Option<serde_json::Value>,
 }
 
 /// 链上 DID 记录。
@@ -148,6 +204,8 @@ pub enum AnchorType {
     IssuedVc,
     /// 网关访问。
     GatewayAccess,
+    /// 密钥加密公钥锚（M3）。
+    KeyEncryption,
     /// 自定义类型（需链主 `register_anchor_type`）。
     Custom(String),
 }
@@ -171,6 +229,7 @@ impl AnchorType {
             Self::OrgMembership => "OrgMembership",
             Self::IssuedVc => "IssuedVc",
             Self::GatewayAccess => "GatewayAccess",
+            Self::KeyEncryption => "KeyEncryption",
             Self::Custom(name) => name,
         }
     }

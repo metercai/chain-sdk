@@ -28,8 +28,6 @@ pub enum ChainSdkMode {
     Mock,
     /// 中心化模拟链（HTTP + WebSocket）。
     Centralized,
-    /// 真实 Substrate 链（subxt）。
-    Chain,
 }
 
 impl ChainSdkMode {
@@ -38,7 +36,6 @@ impl ChainSdkMode {
         match self {
             Self::Mock => "mock",
             Self::Centralized => "centralized",
-            Self::Chain => "chain",
         }
     }
 
@@ -46,7 +43,6 @@ impl ChainSdkMode {
         match value.trim().to_ascii_lowercase().as_str() {
             "mock" => Ok(Self::Mock),
             "centralized" => Ok(Self::Centralized),
-            "chain" => Ok(Self::Chain),
             other => Err(ChainSdkError::ConfigError(format!(
                 "mode expects mock|centralized|chain, got {other}"
             ))),
@@ -56,8 +52,8 @@ impl ChainSdkMode {
 
 /// SDK 构造角色。
 ///
-/// **两角色线性包含**：`Verifier ⊂ Issuer`。`role = "app"` 是 `Issuer` 的
-/// 反序列化别名，向后兼容旧配置；不存在独立的 `App` 变体。
+/// **两角色线性包含**：`Verifier ⊂ Issuer`。M3 只接受 `verifier`/`issuer`；
+/// `role = "app"` 旧别名已删除（M1/M2 未生产，不做兼容）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SdkRole {
@@ -65,7 +61,6 @@ pub enum SdkRole {
     #[default]
     Verifier,
     /// 读写：加载 `chain-account/` 与 `participant-did/` 两类密钥。
-    #[serde(alias = "app")]
     Issuer,
 }
 
@@ -83,9 +78,9 @@ impl SdkRole {
     fn parse(value: &str) -> Result<Self, ChainSdkError> {
         match value.trim().to_ascii_lowercase().as_str() {
             "verifier" => Ok(Self::Verifier),
-            "issuer" | "app" => Ok(Self::Issuer),
+            "issuer" => Ok(Self::Issuer),
             other => Err(ChainSdkError::ConfigError(format!(
-                "role expects verifier|issuer|app, got {other}"
+                "role expects verifier|issuer, got {other}"
             ))),
         }
     }
@@ -156,7 +151,7 @@ pub struct ParticipantConfig {
     pub controller_did: String,
 }
 
-/// `did-sdk<Server>` 装配参数。
+/// did-sdk base 装配参数。
 ///
 /// VC 存储与 Disclosures 存储均由 `did-sdk` 管理（S17）；`chain-sdk` 只提供
 /// 目录，不读取、不写入 VC 文件。
@@ -234,7 +229,7 @@ pub struct ChainSdkConfig {
     pub key_vault: KeyVaultConfig,
     /// 参与方自身配置。
     pub participant: ParticipantConfig,
-    /// `did-sdk<Server>` 装配参数。
+    /// did-sdk base 装配参数。
     pub did: DidConfig,
     /// Mock 后端参数。
     pub mock: MockConfig,
@@ -250,6 +245,8 @@ pub struct ChainSdkConfig {
     pub cache_ttl_secs: u64,
     /// 续期提醒窗口（秒）。
     pub valid_until_refresh_window_secs: u64,
+    /// G8 attestation 信任根（signer did:key）；未配置时不校验。
+    pub attestation_trust_root: Option<String>,
     /// 已解析的密钥库密码（不序列化、不打印）。
     #[serde(skip)]
     pub resolved_password: Option<SecretString>,
@@ -271,6 +268,7 @@ impl Default for ChainSdkConfig {
             require_finalized_node: true,
             cache_ttl_secs: 300,
             valid_until_refresh_window_secs: 86_400,
+            attestation_trust_root: None,
             resolved_password: None,
         }
     }
@@ -281,7 +279,7 @@ impl Default for ChainSdkConfig {
 pub struct ConfigOverrides {
     /// `mock` / `centralized` / `chain`。
     pub mode: Option<String>,
-    /// `verifier` / `issuer`（`app` 为别名）。
+    /// `verifier` / `issuer`。
     pub role: Option<String>,
     /// 本参与方 id。
     pub participant_id: Option<u32>,
@@ -346,6 +344,7 @@ struct FileSection {
     cache_ttl_secs: Option<u64>,
     valid_until_refresh_window_secs: Option<u64>,
     require_finalized_node: Option<bool>,
+    attestation_trust_root: Option<String>,
     key_vault: Option<FileKeyVault>,
     participant: Option<FileParticipant>,
     did: Option<FileDid>,
@@ -446,6 +445,9 @@ fn apply_file(config: &mut ChainSdkConfig) -> Result<(), ChainSdkError> {
     }
     if let Some(value) = section.require_finalized_node {
         config.require_finalized_node = value;
+    }
+    if let Some(value) = section.attestation_trust_root {
+        config.attestation_trust_root = Some(value);
     }
     if let Some(kv) = section.key_vault {
         if let Some(value) = kv.scheme {
@@ -577,6 +579,9 @@ fn apply_env(config: &mut ChainSdkConfig) -> Result<(), ChainSdkError> {
     }
     if let Some(value) = env_bool("CHAIN_SDK_ISSUER_SIGNING")? {
         config.capabilities.issuer_signing = value;
+    }
+    if let Some(value) = env_string("CHAIN_SDK_ATTESTATION_TRUST_ROOT") {
+        config.attestation_trust_root = Some(value);
     }
     if let Some(value) = env_string("CHAIN_SDK_CENTRALIZED_ENDPOINT") {
         config.centralized_endpoint = value;
@@ -759,9 +764,6 @@ fn validate_for_resolve(config: &ChainSdkConfig) -> Result<(), ChainSdkError> {
         ChainSdkMode::Centralized if config.centralized_endpoint.trim().is_empty() => Err(
             ChainSdkError::ConfigError("mode centralized requires centralized_endpoint".into()),
         ),
-        ChainSdkMode::Chain if config.chain_endpoint.trim().is_empty() => Err(
-            ChainSdkError::ConfigError("mode chain requires chain_endpoint".into()),
-        ),
         _ => Ok(()),
     }
 }
@@ -852,7 +854,6 @@ fn backend_from_core(core: SdkCore) -> Result<Arc<dyn ChainSdk>, ChainSdkError> 
         ChainSdkMode::Centralized => Ok(Arc::new(crate::centralized::CentralizedChainSdk::new(
             core,
         )?)),
-        ChainSdkMode::Chain => Ok(Arc::new(crate::chain::ChainModeSdk::new(core))),
     }
 }
 
@@ -896,14 +897,6 @@ pub fn build_mock_chain_sdk_with_state_handle_and_vault(
     )))
 }
 
-/// 构造具体的 Chain 后端（测试需要具体类型时使用）。
-pub fn build_chain_mode_sdk(
-    config: &ChainSdkConfig,
-) -> Result<Arc<crate::chain::ChainModeSdk>, ChainSdkError> {
-    let core = assemble_core(config)?;
-    Ok(Arc::new(crate::chain::ChainModeSdk::new(core)))
-}
-
 /// Centralized backend with an injected vault.
 pub fn build_centralized_chain_sdk_with_vault(
     config: &ChainSdkConfig,
@@ -913,26 +906,6 @@ pub fn build_centralized_chain_sdk_with_vault(
     Ok(Arc::new(crate::centralized::CentralizedChainSdk::new(
         core,
     )?))
-}
-
-/// Chain backend with a caller-supplied chain provider (another chain SDK).
-pub fn build_chain_mode_sdk_with_provider(
-    config: &ChainSdkConfig,
-    provider: std::sync::Arc<dyn crate::providers::ChainProvider>,
-) -> Result<Arc<crate::chain::ChainModeSdk>, ChainSdkError> {
-    let core = assemble_core(config)?;
-    Ok(Arc::new(crate::chain::ChainModeSdk::with_provider(
-        core, provider,
-    )))
-}
-
-/// Chain backend with an injected vault.
-pub fn build_chain_mode_sdk_with_vault(
-    config: &ChainSdkConfig,
-    vault: Arc<dyn KeyVault>,
-) -> Result<Arc<crate::chain::ChainModeSdk>, ChainSdkError> {
-    let core = assemble_core_with_vault(config, Some(vault))?;
-    Ok(Arc::new(crate::chain::ChainModeSdk::new(core)))
 }
 
 /// 构造具体的 Centralized 后端（测试需要具体类型时使用）。

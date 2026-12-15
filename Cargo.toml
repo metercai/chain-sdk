@@ -1,6 +1,6 @@
 [package]
 name = "chain-sdk"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -17,17 +17,16 @@ members = ["."]
 default-members = ["."]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/metercai/chain-sdk"
 
 [workspace.dependencies]
-# 外部依赖：由 did-sdk 仓库发布；pin tag 保证可重现构建。
-# 本地联调可临时加 [patch] 指向 ../did-sdk（不提交）。
-keyvault-core = { git = "https://github.com/metercai/did-sdk", rev = "c2c69cef10a724e391bafa7260974456f15f1959", package = "keyvault-core" }
-did-sdk = { git = "https://github.com/metercai/did-sdk", rev = "c2c69cef10a724e391bafa7260974456f15f1959" }
+# M3 target: single DidSdk. Development uses the sibling did-sdk until v0.3.0 is tagged.
+did-sdk = { path = "../did-sdk" }
+keyvault-core = { path = "../did-sdk/keyvault-core", package = "keyvault-core" }
 
 async-trait = "0.1.91"
 async-lock = "3"
@@ -55,7 +54,6 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = [
   "handshake",
   "rustls-tls-webpki-roots",
 ] }
-subxt = "0.50"
 
 wiremock = "0.6"
 tempfile = "3"
@@ -79,7 +77,6 @@ hex = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 tokio-tungstenite = { workspace = true }
-subxt = { workspace = true, optional = true }
 dirs = { workspace = true }
 sha2 = { workspace = true }
 base64 = { workspace = true }
@@ -95,8 +92,7 @@ tokio = { workspace = true, features = ["full"] }
 tracing-subscriber = { workspace = true }
 
 [features]
-default = ["subxt-provider"]
-subxt-provider = ["dep:subxt"]
+default = []
 # 能力子集（S17）：仅做 feature 门控，避免 Verifier 拉入全量依赖。
 did-resolution = []
 vc-wallet = []

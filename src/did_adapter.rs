@@ -1,22 +1,21 @@
-//! 按角色装配 `did-sdk<Server>`，并把它收敛为内部 [`DidPort`]。
+//! 装配单一 did-sdk base，并向 did-sdk 注入 `did:web` resolver。
 //!
-//! 为什么不直接持有 `Arc<dyn did_sdk::DidSdk>`：`did-sdk 0.1.0` 的
-//! `DidSdk<M: SdkMode>` 是**具体泛型结构**，不是对象安全 trait；能力也按
-//! `Client` / `Server` 分别 impl（`resolve_did_web` 只在 `Server`）。
+//! 约定（D-03 / D-05）：
 //!
-//! 约定（D-02 / D-05）：
-//!
-//! - `did-sdk` 以 `key_vault = None` 构造：参与方签名私钥只在 `chain-sdk` 侧；
+//! - `did-sdk` 使用独立的空 MemoryKeystore；参与方/服务私钥只在 `chain-sdk` 侧；
 //! - `did-resolution` 两角色都装配；`vc-wallet` 由 `did-sdk` 自身持有存储；
 //! - `resolve_did`（链上记录）由 `chain-sdk` 的三后端实现，**不**委托 did-sdk；
-//! - `resolve_did_key` 用 `keyvault-core` 离线解码，不依赖 did-sdk 的 Client 模式。
+//! - `resolve_did_key` 用 `keyvault-core` 离线解码。
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use did_sdk::{DidSdk, DidSdkMode, Server, ServerConfig, build_server_sdk};
+use did_sdk::{
+    DidResolver, DidSdk, DidSdkConfig, DidSdkError, build_did_sdk_with_vault_and_resolver,
+};
+use keyvault_core::{KeyVault, MemoryKeystore};
 
-use crate::config::{ChainSdkConfig, ChainSdkMode};
+use crate::config::ChainSdkConfig;
 use crate::{ChainSdkError, DidDocument, Ed25519PublicKey, VerificationMethod};
 
 /// `chain-sdk` 需要的 DID 解析能力（可注入 mock 以便测试）。
@@ -53,37 +52,73 @@ pub(crate) fn map_did_err(error: did_sdk::DidSdkError) -> ChainSdkError {
     }
 }
 
-/// 基于 `did-sdk<Server>` 的适配器。
+/// Service-side `did:web` resolver injected into did-sdk.
+pub(crate) struct ChainDidWebResolver {
+    http: reqwest::Client,
+}
+
+impl ChainDidWebResolver {
+    fn new() -> Self {
+        Self {
+            http: reqwest::Client::new(),
+        }
+    }
+
+    async fn fetch(&self, did: &str) -> Result<did_sdk::DidDocument, DidSdkError> {
+        let url = did_web_url(did)?;
+        let response = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|error| DidSdkError::DidResolutionFailed(format!("fetch {url}: {error}")))?;
+        if !response.status().is_success() {
+            return Err(DidSdkError::DidResolutionFailed(format!(
+                "fetch {url}: HTTP {}",
+                response.status()
+            )));
+        }
+        response
+            .json()
+            .await
+            .map_err(|error| DidSdkError::DidResolutionFailed(format!("parse {url}: {error}")))
+    }
+}
+
+#[async_trait]
+impl DidResolver for ChainDidWebResolver {
+    async fn resolve_did(&self, did: &str) -> Result<Option<did_sdk::DidDocument>, DidSdkError> {
+        if !did.starts_with("did:web:") {
+            return Ok(None);
+        }
+        self.fetch(did).await.map(Some)
+    }
+}
+
+/// Adapter around the single did-sdk base.
 pub(crate) struct DidSdkAdapter {
-    sdk: Arc<DidSdk<Server>>,
+    sdk: Arc<DidSdk>,
+    resolver: Arc<ChainDidWebResolver>,
 }
 
 impl DidSdkAdapter {
-    /// 按 `chain-sdk` 配置装配 did-sdk。
-    ///
-    /// 要求 `participant.controller_did` 非空（由 `validate_for_build` 保证）。
+    /// Build did-sdk for chain-sdk. Service keys stay in chain-sdk's own vault.
     pub(crate) fn build(config: &ChainSdkConfig) -> Result<Self, ChainSdkError> {
-        let mode = match config.mode {
-            ChainSdkMode::Mock => DidSdkMode::Mock,
-            ChainSdkMode::Centralized | ChainSdkMode::Chain => DidSdkMode::Centralized,
-        };
-        let server = ServerConfig {
-            mode,
-            participant_did: config.participant.controller_did.clone(),
+        let resolver = Arc::new(ChainDidWebResolver::new());
+        let base_config = DidSdkConfig {
             vc_storage_path: config.did.vc_storage_path.clone(),
-            key_vault: None,
-            resolved_password: None,
-            centralized_endpoint: config.centralized_endpoint.clone(),
-            cache_ttl_secs: config.cache_ttl_secs,
+            resolved_password: config.resolved_password.clone(),
+            ..Default::default()
         };
-        let sdk = build_server_sdk(&server)
+        let vault: Arc<dyn KeyVault> = Arc::new(MemoryKeystore::new());
+        let sdk = build_did_sdk_with_vault_and_resolver(&base_config, vault, resolver.clone())
             .map_err(|error| ChainSdkError::ConfigError(format!("did-sdk: {error}")))?;
-        Ok(Self { sdk })
+        Ok(Self { sdk, resolver })
     }
 
-    /// 底层 did-sdk 句柄（P11 的 VC 组装/校验可能用到）。
+    /// Underlying did-sdk handle.
     #[allow(dead_code)]
-    pub(crate) fn sdk(&self) -> &Arc<DidSdk<Server>> {
+    pub(crate) fn sdk(&self) -> &Arc<DidSdk> {
         &self.sdk
     }
 }
@@ -97,10 +132,11 @@ impl DidPort for DidSdkAdapter {
     }
 
     async fn resolve_did_web(&self, did: &str) -> Result<DidDocument, ChainSdkError> {
-        let document =
-            self.sdk.resolve_did_web(did).await.map_err(|error| {
-                ChainSdkError::InvalidArgument(format!("did:web {did}: {error}"))
-            })?;
+        let document = self
+            .resolver
+            .fetch(did)
+            .await
+            .map_err(|error| ChainSdkError::InvalidArgument(format!("did:web {did}: {error}")))?;
         Ok(convert_document(document))
     }
 
@@ -113,6 +149,25 @@ impl DidPort for DidSdkAdapter {
             .verify_vp(presentation, expected_challenge)
             .await
             .map_err(map_did_err)
+    }
+}
+
+fn did_web_url(did: &str) -> Result<String, did_sdk::DidSdkError> {
+    use did_sdk::DidSdkError;
+    let rest = did
+        .strip_prefix("did:web:")
+        .ok_or_else(|| DidSdkError::DidResolutionFailed(format!("not a did:web: {did}")))?;
+    let percent_decode = |value: &str| value.replace("%3A", ":").replace("%3a", ":");
+    let mut parts = rest.split(':');
+    let host = parts
+        .next()
+        .ok_or_else(|| DidSdkError::DidResolutionFailed("empty did:web host".into()))?;
+    let host = percent_decode(host);
+    let path: Vec<String> = parts.map(percent_decode).collect();
+    if path.is_empty() {
+        Ok(format!("https://{host}/.well-known/did.json"))
+    } else {
+        Ok(format!("https://{host}/{}/did.json", path.join("/")))
     }
 }
 

@@ -419,26 +419,3 @@ impl SelectiveDisclosure for crate::centralized::CentralizedChainSdk {
         verify(self, did, presentation, expected).await
     }
 }
-
-#[async_trait]
-impl SelectiveDisclosure for crate::chain::ChainModeSdk {
-    async fn issue_sd_credential(
-        &self,
-        request: SdIssueRequest,
-    ) -> Result<SdIssuedCredential, ChainSdkError> {
-        issue(self, request).await
-    }
-
-    async fn verify_sd_presentation(
-        &self,
-        presentation: &SdPresentation,
-        expected: &SdExpected,
-    ) -> Result<SdVerificationReport, ChainSdkError> {
-        let did = self
-            .core()
-            .did
-            .as_deref()
-            .ok_or_else(|| ChainSdkError::SignerUnavailable("did-sdk not assembled".into()))?;
-        verify(self, did, presentation, expected).await
-    }
-}

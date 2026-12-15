@@ -74,6 +74,9 @@ pub enum ChainSdkError {
     /// `_sd_alg` 不是受支持的算法。
     #[error("Unsupported SD algorithm: {0}")]
     SdAlgUnsupported(String),
+    /// G8 attestation 校验失败。
+    #[error("Attestation invalid: {0}")]
+    AttestationInvalid(String),
     /// 配置错误。
     #[error("Configuration error: {0}")]
     ConfigError(String),

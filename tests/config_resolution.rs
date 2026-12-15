@@ -1,4 +1,4 @@
-//! S2 / S3-AppAlias：配置默认值、env、override 优先级与 `role = "app"` 别名。
+//! S2 / M3 target：配置默认值、env、override 优先级与移除 `role = "app"` 兼容。
 //!
 //! 所有用例都通过 `temp_env` 隔离环境变量，并把 `CHAIN_SDK_HOME` 指向临时目录，
 //! 避免在开发者机器上写入密钥/密码文件。
@@ -73,15 +73,14 @@ fn default_resolution_is_mock_verifier() {
 }
 
 #[test]
-fn role_app_alias_maps_to_issuer() {
-    let config: ChainSdkConfig = toml::from_str("mode = \"mock\"\nrole = \"app\"\n").unwrap();
-    assert_eq!(config.role, SdkRole::Issuer);
-
+fn role_only_accepts_verifier_and_issuer() {
     let config: ChainSdkConfig = toml::from_str("role = \"issuer\"").unwrap();
     assert_eq!(config.role, SdkRole::Issuer);
 
     let config: ChainSdkConfig = toml::from_str("role = \"verifier\"").unwrap();
     assert_eq!(config.role, SdkRole::Verifier);
+
+    assert!(toml::from_str::<ChainSdkConfig>("role = \"app\"").is_err());
 }
 
 #[test]
