@@ -5,7 +5,7 @@
 //! mini_cli health                     # health_check
 //! mini_cli get-anchor <anchor_id>     # 查询锚定
 //! mini_cli create-anchor <type> <payload_hash> [valid_until]
-//! mini_cli bootstrap-service <endpoint> <service_id> <issuer_did>
+//! mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id>
 //! ```
 //!
 //! 配置解析顺序见 `docs/ChainSdk-Interface-Contract.md` §8；可用
@@ -40,15 +40,18 @@ async fn run() -> Result<(), String> {
         "init-keys" => init_keys().await,
         "bootstrap-service" => {
             let endpoint = args.next().ok_or_else(|| {
-                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did>".to_string()
+                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id>".to_string()
             })?;
             let service_id = args.next().ok_or_else(|| {
-                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did>".to_string()
+                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id>".to_string()
             })?;
             let issuer_did = args.next().ok_or_else(|| {
-                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did>".to_string()
+                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id>".to_string()
             })?;
-            bootstrap_service(&endpoint, &service_id, &issuer_did).await
+            let operator_key = args.next().ok_or_else(|| {
+                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id>".to_string()
+            })?;
+            bootstrap_service(&endpoint, &service_id, &issuer_did, &operator_key).await
         }
         "health" => {
             let sdk = sdk()?;
@@ -151,6 +154,7 @@ async fn bootstrap_service(
     endpoint: &str,
     service_id: &str,
     issuer_did: &str,
+    operator_key_id: &str,
 ) -> Result<(), String> {
     let config = resolve_config(ConfigOverrides {
         role: Some("issuer".into()),
@@ -158,11 +162,8 @@ async fn bootstrap_service(
     })
     .map_err(|error| error.to_string())?;
     let vault = build_key_vault(&config).map_err(|error| error.to_string())?;
-    let operator_key = KeyId(config.key_vault.keys.operator.clone());
-    let operator = config
-        .key_vault
-        .keys
-        .operator
+    let operator_key = KeyId(operator_key_id.to_string());
+    let operator = operator_key_id
         .strip_prefix("chain-account/")
         .ok_or_else(|| "operator key must be chain-account/<SS58>".to_string())?
         .to_string();
