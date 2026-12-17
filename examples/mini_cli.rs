@@ -5,17 +5,22 @@
 //! mini_cli health                     # health_check
 //! mini_cli get-anchor <anchor_id>     # 查询锚定
 //! mini_cli create-anchor <type> <payload_hash> [valid_until]
+//! mini_cli bootstrap-service <endpoint> <service_id> <issuer_did>
 //! ```
 //!
 //! 配置解析顺序见 `docs/ChainSdk-Interface-Contract.md` §8；可用
 //! `CHAIN_SDK_HOME` / `CHAIN_SDK_CONFIG_FILE` / 环境变量覆盖。
 
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use chain_sdk::config::{ConfigOverrides, resolve_config};
-use chain_sdk::{AnchorType, build_chain_sdk};
-use keyvault_core::{FileKeystore, KeyAlgorithm, KeyNamespace, KeyVault};
+use chain_sdk::config::{ConfigOverrides, build_key_vault, resolve_config};
+use chain_sdk::did_sdk::SelfIdentityManager;
+use chain_sdk::{AnchorType, SelfIdentityBinding, ServiceDidRole, build_chain_sdk};
+use keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
 use secrecy::ExposeSecret;
+use serde_json::{Value, json};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -33,6 +38,18 @@ async fn run() -> Result<(), String> {
     let command = args.next().unwrap_or_else(|| "health".to_string());
     match command.as_str() {
         "init-keys" => init_keys().await,
+        "bootstrap-service" => {
+            let endpoint = args.next().ok_or_else(|| {
+                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did>".to_string()
+            })?;
+            let service_id = args.next().ok_or_else(|| {
+                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did>".to_string()
+            })?;
+            let issuer_did = args.next().ok_or_else(|| {
+                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did>".to_string()
+            })?;
+            bootstrap_service(&endpoint, &service_id, &issuer_did).await
+        }
         "health" => {
             let sdk = sdk()?;
             let health = sdk
@@ -75,7 +92,7 @@ async fn run() -> Result<(), String> {
         }
         "help" | "--help" | "-h" => {
             println!(
-                "mini_cli <init-keys|health|get-anchor|create-anchor>\n\
+                "mini_cli <init-keys|health|get-anchor|create-anchor|bootstrap-service>\n\
                  env: CHAIN_SDK_HOME, CHAIN_SDK_CONFIG_FILE, CHAIN_SDK_MODE, CHAIN_SDK_ROLE, ..."
             );
             Ok(())
@@ -99,19 +116,18 @@ async fn init_keys() -> Result<(), String> {
     if config.key_vault.scheme != "file-keystore" {
         return Err("init-keys requires key_vault.scheme = \"file-keystore\"".into());
     }
-    let password = config
-        .resolved_password
-        .clone()
-        .ok_or_else(|| "keystore password was not resolved".to_string())?;
-    let vault = FileKeystore::new(config.key_vault.path.clone(), password)
-        .map_err(|error| error.to_string())?;
-
+    let vault = build_key_vault(&config).map_err(|error| error.to_string())?;
+    let identity_manager = SelfIdentityManager::new(vault.clone(), KeyNamespace::ServiceDid, None);
     let chain_key = vault
         .generate(KeyNamespace::ChainAccount, KeyAlgorithm::Sr25519)
         .await
         .map_err(|error| error.to_string())?;
     let did_key = vault
         .generate(KeyNamespace::ParticipantDid, KeyAlgorithm::Ed25519)
+        .await
+        .map_err(|error| error.to_string())?;
+    let service = identity_manager
+        .generate(Some("m3-gateway-service"))
         .await
         .map_err(|error| error.to_string())?;
 
@@ -122,11 +138,176 @@ async fn init_keys() -> Result<(), String> {
     println!("[chain_sdk.key_vault.keys]");
     println!("operator = \"{}\"", chain_key.0);
     println!("participant_did = \"{}\"", did_key.0);
+    println!("service_did = \"{}\"", service.key_id.0);
+    println!("service_identity_did = \"{}\"", service.active_did);
     let _ = config
         .resolved_password
         .as_ref()
         .map(ExposeSecret::expose_secret);
     Ok(())
+}
+
+async fn bootstrap_service(
+    endpoint: &str,
+    service_id: &str,
+    issuer_did: &str,
+) -> Result<(), String> {
+    let config = resolve_config(ConfigOverrides {
+        role: Some("issuer".into()),
+        ..Default::default()
+    })
+    .map_err(|error| error.to_string())?;
+    let vault = build_key_vault(&config).map_err(|error| error.to_string())?;
+    let operator_key = KeyId(config.key_vault.keys.operator.clone());
+    let operator = config
+        .key_vault
+        .keys
+        .operator
+        .strip_prefix("chain-account/")
+        .ok_or_else(|| "operator key must be chain-account/<SS58>".to_string())?
+        .to_string();
+    let manager = SelfIdentityManager::new(vault.clone(), KeyNamespace::ServiceDid, None);
+    let service = manager
+        .list()
+        .into_iter()
+        .find(|identity| identity.state == chain_sdk::did_sdk::SelfIdentityState::Active)
+        .ok_or_else(|| "no service-did key in the vault; run init-keys first".to_string())?;
+    let client = reqwest::Client::new();
+    signed_post(
+        &client,
+        endpoint,
+        "register_service",
+        "/services",
+        &json!({"service_id": service_id, "service_kind": "base_gateway"}),
+        &operator,
+        &operator_key,
+        &vault,
+    )
+    .await?;
+    for (did, role, subject_kind, roles) in [
+        (
+            issuer_did.to_string(),
+            ServiceDidRole::Issuer,
+            "issuer_did",
+            vec!["issuer".to_string()],
+        ),
+        (
+            service.active_did.clone(),
+            ServiceDidRole::Service,
+            "service_did",
+            vec!["service".to_string()],
+        ),
+    ] {
+        let credential = signed_binding(
+            service_id,
+            &did,
+            subject_kind,
+            roles,
+            &operator,
+            &operator_key,
+            &vault,
+        )
+        .await?;
+        let path = format!("/services/{service_id}/dids");
+        signed_post(
+            &client,
+            endpoint,
+            "register_service_did",
+            &path,
+            &json!({"did": did, "role": role, "credential": credential}),
+            &operator,
+            &operator_key,
+            &vault,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn signed_binding(
+    service_id: &str,
+    subject_did: &str,
+    subject_kind: &str,
+    roles: Vec<String>,
+    authority: &str,
+    authority_key: &KeyId,
+    vault: &Arc<dyn KeyVault>,
+) -> Result<SelfIdentityBinding, String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs();
+    let mut binding = SelfIdentityBinding {
+        version: 1,
+        binding_id: format!("m3-{subject_kind}-{now}-{subject_did}"),
+        service_id: service_id.to_string(),
+        subject_did: subject_did.to_string(),
+        subject_kind: subject_kind.to_string(),
+        roles,
+        scope_kind: "system".into(),
+        scope_id: service_id.to_string(),
+        authority_kind: "chain_account".into(),
+        authority: authority.to_string(),
+        issued_at: now,
+        valid_from: 0,
+        valid_until: None,
+        epoch: 1,
+        signature: String::new(),
+    };
+    let signature = vault
+        .sign_checked(
+            authority_key,
+            binding.canonical_preimage().as_bytes(),
+            KeyNamespace::ChainAccount,
+            KeyAlgorithm::Sr25519,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    binding.signature = hex::encode(signature.0);
+    Ok(binding)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn signed_post(
+    client: &reqwest::Client,
+    endpoint: &str,
+    operation: &str,
+    path: &str,
+    body: &Value,
+    operator: &str,
+    operator_key: &KeyId,
+    vault: &Arc<dyn KeyVault>,
+) -> Result<Value, String> {
+    let canonical = chain_sdk::canonical_json(body).map_err(|error| error.to_string())?;
+    let mut payload = operation.as_bytes().to_vec();
+    payload.push(b'\n');
+    payload.extend_from_slice(&canonical);
+    let signature = vault
+        .sign_checked(
+            operator_key,
+            &payload,
+            KeyNamespace::ChainAccount,
+            KeyAlgorithm::Sr25519,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let url = format!("{}{}", endpoint.trim_end_matches('/'), path);
+    let response = client
+        .post(url)
+        .header("content-type", "application/json")
+        .header("x-chain-op", operation)
+        .header("x-chain-signer", format!("chain-account/{operator}"))
+        .header("x-chain-signature", hex::encode(signature.0))
+        .json(body)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    let status = response.status();
+    let text = response.text().await.map_err(|error| error.to_string())?;
+    if !status.is_success() {
+        return Err(format!("{operation} failed ({status}): {text}"));
+    }
+    Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({"status": status.as_u16()})))
 }
 
 fn parse_anchor_type(value: &str) -> AnchorType {
