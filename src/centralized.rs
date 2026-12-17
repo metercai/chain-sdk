@@ -186,6 +186,8 @@ struct CreateAnchorBody<'a> {
     subject: Option<&'a crate::AnchorSubject>,
     #[serde(skip_serializing_if = "Option::is_none")]
     public_payload: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_id: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -537,6 +539,7 @@ impl ChainSdk for CentralizedChainSdk {
             valid_until,
             subject: options.subject.as_ref(),
             public_payload: options.public_payload.as_ref(),
+            service_id: options.service_id.as_deref(),
         };
         let response = self
             .signed_post("create_anchor", &["anchors"], &body)
@@ -733,4 +736,85 @@ fn start_event_stream(endpoint: String, table: Arc<SubscriptionTable>) {
             runtime.block_on(run_event_stream(endpoint, table));
         }
     });
+}
+
+#[async_trait]
+impl crate::service_identity::ServiceIdentityRegistry for CentralizedChainSdk {
+    async fn service_identity(
+        &self,
+        service_id: &str,
+    ) -> Result<crate::service_identity::ServiceIdentity, ChainSdkError> {
+        let url = self.url(&["services", service_id])?;
+        self.fetch_required(url, "get_service_identity").await
+    }
+
+    async fn verify_delegation(
+        &self,
+        credential: &[u8],
+    ) -> Result<crate::service_identity::ServiceBindingVerification, ChainSdkError> {
+        use crate::service_identity::{
+            SelfIdentityBinding, ServiceBindingVerification, ServiceDidRole, ServiceDidState,
+            ServiceIdentityState,
+        };
+
+        let binding: SelfIdentityBinding = serde_json::from_slice(credential).map_err(|error| {
+            ChainSdkError::ServiceIdentityBindingInvalid(format!("credential: {error}"))
+        })?;
+        binding.verify_signature()?;
+        if !binding.is_valid_at(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0),
+        ) {
+            return Ok(ServiceBindingVerification {
+                valid: false,
+                reason: Some("credential is expired or not yet valid".into()),
+            });
+        }
+        let identity = self.service_identity(&binding.service_id).await?;
+        if identity.state != ServiceIdentityState::Active {
+            return Ok(ServiceBindingVerification {
+                valid: false,
+                reason: Some("service is not active".into()),
+            });
+        }
+        let role = match binding.subject_kind.as_str() {
+            "issuer_did" => ServiceDidRole::Issuer,
+            "service_did" => ServiceDidRole::Service,
+            _ => {
+                return Ok(ServiceBindingVerification {
+                    valid: false,
+                    reason: Some("unsupported subject_kind".into()),
+                });
+            }
+        };
+        let matching = if role == ServiceDidRole::Issuer {
+            identity.issuer_did.as_ref()
+        } else {
+            identity
+                .service_dids
+                .iter()
+                .find(|entry| entry.did == binding.subject_did)
+        };
+        let Some(matching) = matching else {
+            return Ok(ServiceBindingVerification {
+                valid: false,
+                reason: Some("binding is not registered".into()),
+            });
+        };
+        let valid = matching.state == ServiceDidState::Active
+            && matching.did == binding.subject_did
+            && matching.role == role
+            && matching.authority == binding.authority
+            && matching.epoch == binding.epoch;
+        Ok(ServiceBindingVerification {
+            valid,
+            reason: if valid {
+                None
+            } else {
+                Some("binding state/role/authority/epoch mismatch".into())
+            },
+        })
+    }
 }

@@ -4,7 +4,7 @@
 **did-sdk 的服务侧超集**。在 did-sdk 的 DID 方法/VC 钱包/SD/校验之上，增加 `did:web`、
 参与方/发行方签名、服务侧 VC 组装、锚定读写、链上 DID 解析、断言签名与事件订阅。
 
-> **当前状态：M3 target v0.2.0 工作区实现中（did-sdk 0.3.0 单一基础 SDK + chain-sdk 服务侧超集）；v0.2.0 尚未发版。**
+> **当前状态：M3 supplement v0.3.0 工作区实现中（did-sdk 0.4.0 单一基础 SDK + chain-sdk 服务侧超集）；v0.3.0 尚未发版。**
 > **M1/M2 未对外正式生产：v0.2.0 为全新 M3 目标，可不兼容 v0.1.1 的角色/状态/旧构造。**
 > M3 目标（见契约 §14）：v0.2.0，补 `KeyEncryption`、`public_payload`、did-sdk/keyvault re-export、
 > G8 锚读证明（owner 选 A）与 G9 typed subject；同时成为 did-sdk 统一基础 SDK 的服务侧超集

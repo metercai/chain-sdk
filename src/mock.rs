@@ -490,6 +490,7 @@ impl ChainSdk for MockChainSdk {
                 valid_until,
                 subject: subject.clone(),
                 public_payload: public_payload.clone(),
+                service_id: options.service_id.clone(),
             };
             state.anchors.insert(anchor_id.clone(), record);
             anchor_id

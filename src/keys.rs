@@ -36,7 +36,10 @@ pub(crate) struct LoadedKeys {
     pub(crate) participant_did: KeyId,
 }
 
-/// 校验配置中的两类密钥前缀（S14），返回 [`LoadedKeys`]。
+/// 校验配置中的密钥前缀（S14），返回 [`LoadedKeys`]。
+///
+/// `participant_did` may be in `participant-did/` (generic) or `issuer-did/` (AIMail
+/// service participant using IssuerDID, M3 Self Identity supplement D5).
 ///
 /// **不做** `vault.load`：`load` 是异步的，由 [`crate::ChainSdk::health_check`]
 /// 或第一次签名时触发；缺失密钥经 [`crate::error::map_vault_err`] 映射为
@@ -55,7 +58,15 @@ pub(crate) fn load_keys(
 /// 仅校验配置中的两个 `KeyId` 前缀，不构造 [`LoadedKeys`]。
 pub(crate) fn validate_configured_keys(keys: &KeyVaultKeys) -> Result<(), ChainSdkError> {
     validate_key_id(&keys.operator, KeyNamespace::ChainAccount)?;
-    validate_key_id(&keys.participant_did, KeyNamespace::ParticipantDid)?;
+    let participant_key = KeyId(keys.participant_did.clone());
+    if participant_key.namespace() != Some(KeyNamespace::ParticipantDid)
+        && participant_key.namespace() != Some(KeyNamespace::IssuerDid)
+    {
+        return Err(ChainSdkError::KeyNamespaceViolation(format!(
+            "key {} must start with participant-did/ or issuer-did/",
+            keys.participant_did
+        )));
+    }
     Ok(())
 }
 
@@ -100,19 +111,18 @@ pub async fn sign_participant_assertion_inner(
     payload: &[u8],
     _purpose: AssertionPurpose,
 ) -> Result<Ed25519Signature, ChainSdkError> {
-    if key.namespace() != Some(KeyNamespace::ParticipantDid) {
-        return Err(ChainSdkError::KeyNamespaceViolation(format!(
-            "sign_participant_assertion requires {PARTICIPANT_DID_PREFIX} namespace; got {}",
-            key.0
-        )));
-    }
+    let namespace = match key.namespace() {
+        Some(KeyNamespace::ParticipantDid) => KeyNamespace::ParticipantDid,
+        Some(KeyNamespace::IssuerDid) => KeyNamespace::IssuerDid,
+        _ => {
+            return Err(ChainSdkError::KeyNamespaceViolation(format!(
+                "sign_participant_assertion requires participant-did/ or issuer-did/ namespace; got {}",
+                key.0
+            )));
+        }
+    };
     let signature = vault
-        .sign_checked(
-            key,
-            payload,
-            KeyNamespace::ParticipantDid,
-            KeyAlgorithm::Ed25519,
-        )
+        .sign_checked(key, payload, namespace, KeyAlgorithm::Ed25519)
         .await
         .map_err(crate::error::map_vault_err)?;
     Ok(Ed25519Signature(signature.0))

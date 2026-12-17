@@ -80,6 +80,12 @@ pub enum ChainSdkError {
     /// 配置错误。
     #[error("Configuration error: {0}")]
     ConfigError(String),
+    /// Service identity 不存在。
+    #[error("Service identity not found: {0}")]
+    ServiceIdentityNotFound(String),
+    /// Service identity credential 无效。
+    #[error("Service identity binding invalid: {0}")]
+    ServiceIdentityBindingInvalid(String),
     /// 当前后端/阶段不支持该操作。
     #[error("Operation not supported: {0}")]
     Unsupported(String),
@@ -104,6 +110,9 @@ pub(crate) fn map_vault_err(error: keyvault_core::KeyVaultError) -> ChainSdkErro
         KE::InvalidPassword => ChainSdkError::SignerUnavailable("invalid keystore password".into()),
         KE::Locked => ChainSdkError::SignerUnavailable("keystore locked".into()),
         KE::SigningFailed(message) => ChainSdkError::SigningFailed(message),
+        KE::DerivationFailed(message) => {
+            ChainSdkError::SigningFailed(format!("key derivation failed: {message}"))
+        }
         KE::IoError(message) => ChainSdkError::ChainUnavailable(message),
         KE::InvalidKeyFormat(message) => ChainSdkError::InvalidArgument(message),
         KE::DecryptionFailed => ChainSdkError::SigningFailed("decryption failed".into()),

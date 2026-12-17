@@ -1,6 +1,6 @@
 [package]
 name = "chain-sdk"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -17,16 +17,16 @@ members = ["."]
 default-members = ["."]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/metercai/chain-sdk"
 
 [workspace.dependencies]
-# M3 target: single DidSdk, fixed to the released v0.3.0.
-did-sdk = { git = "https://github.com/metercai/did-sdk", tag = "v0.3.0" }
-keyvault-core = { git = "https://github.com/metercai/did-sdk", tag = "v0.3.0", package = "keyvault-core" }
+# M3 supplement: single DidSdk, fixed to the released v0.4.0.
+did-sdk = { git = "https://github.com/metercai/did-sdk", tag = "v0.4.0" }
+keyvault-core = { git = "https://github.com/metercai/did-sdk", tag = "v0.4.0", package = "keyvault-core" }
 
 async-trait = "0.1.91"
 async-lock = "3"

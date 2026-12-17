@@ -44,6 +44,7 @@ pub mod events;
 pub mod keys;
 pub mod mock;
 pub mod sd;
+pub mod service_identity;
 pub mod types;
 
 mod role_gate;
@@ -72,6 +73,12 @@ pub use mock::{FailureRule, MockChainSdk, MockState, MockStateHandle};
 pub use sd::{
     SdDisclosure, SdExpected, SdIssueRequest, SdIssuedCredential, SdPresentation,
     SdVerificationReport, SelectiveDisclosure,
+};
+pub use service_identity::{
+    ClientServiceBinding, IssuerInstance, IssuerInstanceRole, IssuerSigner, SelfIdentityBinding,
+    ServiceBindingState, ServiceBindingVerification, ServiceDidBinding, ServiceDidRole,
+    ServiceDidState, ServiceIdentity, ServiceIdentityManager, ServiceIdentityRegistry,
+    ServiceIdentityState, ServiceInstanceBinding, ServiceKind,
 };
 pub use types::{
     AnchorCreateOptions, AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AssertionPurpose,

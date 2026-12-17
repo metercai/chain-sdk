@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "chain-sdk"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -415,8 +415,8 @@ checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 
 [[package]]
 name = "did-sdk"
-version = "0.3.0"
-source = "git+https://github.com/metercai/did-sdk?tag=v0.3.0#8a883b0cfd3b73e035222c9e172c6ef782338d02"
+version = "0.4.0"
+source = "git+https://github.com/metercai/did-sdk?tag=v0.4.0#f5bbf3b459bd7519e5532c1fb75437fc97e7dd3c"
 dependencies = [
  "argon2",
  "async-lock",
@@ -764,6 +764,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hkdf"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
+dependencies = [
+ "hmac",
+]
+
+[[package]]
+name = "hmac"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+dependencies = [
+ "digest 0.10.7",
+]
+
+[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1036,8 +1054,8 @@ dependencies = [
 
 [[package]]
 name = "keyvault-core"
-version = "0.3.0"
-source = "git+https://github.com/metercai/did-sdk?tag=v0.3.0#8a883b0cfd3b73e035222c9e172c6ef782338d02"
+version = "0.4.0"
+source = "git+https://github.com/metercai/did-sdk?tag=v0.4.0#f5bbf3b459bd7519e5532c1fb75437fc97e7dd3c"
 dependencies = [
  "argon2",
  "async-lock",
@@ -1049,6 +1067,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "hex",
+ "hkdf",
  "multibase",
  "schnorrkel",
  "secrecy",

@@ -55,6 +55,7 @@ async fn scoped_create_persists_subject_and_public_payload() {
             AnchorCreateOptions {
                 subject: Some(AnchorSubject::Email("alice@example.com".into())),
                 public_payload: Some(json!({"enc_pub_b64": "AAAA"})),
+                service_id: Some("service:base".into()),
             },
         )
         .await
@@ -67,6 +68,7 @@ async fn scoped_create_persists_subject_and_public_payload() {
         Some(AnchorSubject::Email("alice@example.com".into()))
     );
     assert_eq!(record.public_payload, Some(json!({"enc_pub_b64": "AAAA"})));
+    assert_eq!(record.service_id.as_deref(), Some("service:base"));
 }
 
 #[tokio::test]

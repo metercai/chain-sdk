@@ -3,8 +3,8 @@
 | Item | Value |
 |---|---|
 | Document | ChainSdk interface contract and implementation specification (initial release) |
-| Package | `chain-sdk` v0.2.0 (M3 target; release candidate) |
-| Status | v0.2.0 M3 target consumes the single local did-sdk 0.3.0 base plus chain-sdk service profile; **M1/M2 are not production and v0.2.0 is a fresh M3 target without v0.1 compatibility guarantees** |
+| Package | `chain-sdk` v0.3.0 (M3 supplement) |
+| Status | v0.3.0 M3 supplement consumes the single did-sdk 0.4.0 base plus chain-sdk service profile; **M1/M2 are not production and v0.2.0 is a fresh M3 target without v0.1 compatibility guarantees**; M3 Self Identity supplement included (2026-12-17) |
 | Audience | Service-side Rust applications (gateways, issuers, verifiers), `chain-owner-sdk`, `did-sdk` maintainers |
 | Normative | This document is the single source of truth for the contract. Any change follows §13. |
 
@@ -263,7 +263,8 @@ See §7.
 | Type | Fields (normative) |
 |---|---|
 | `ParticipantRecord` | `participant_id: u32`, `controller_did: String`, `operator: String` (SS58), `chain_role: ChainRole`, `business_types: Vec<BusinessType>`, `authorized_domains: Vec<String>`, `active: bool` |
-| `AnchorRecord` | `anchor_id`, `anchor_type: AnchorType`, `submitter_id: u32`, `issuer_did: String`, `delegated_by_did: Option<String>`, `payload_hash: String`, `revoked: bool`, `created_at: u64`, `valid_until: u64` |
+| `AnchorRecord` | `anchor_id`, `anchor_type: AnchorType`, `submitter_id: u32`, `issuer_did: String`, `delegated_by_did: Option<String>`, `payload_hash: String`, `service_id: Option<String>` (M3 supplement; AIMail M3 anchors required), `revoked: bool`, `created_at: u64`, `valid_until: u64` |
+| `AnchorCreateOptions` | `subject: Option<AnchorSubject>`, `public_payload: Option<serde_json::Value>`, `service_id: Option<String>` |
 | `DidRecord` | `did: String`, `doc_hash: Option<String>`, `owner: Option<String>`, `block_number: Option<u64>` |
 | `DidDocument` | `id: String`, `verification_methods: Vec<VerificationMethod>` |
 | `VerificationMethod` | `id`, `controller`, `public_key_bytes: Vec<u8>` |
@@ -320,7 +321,10 @@ authorization.**
 | Namespace | Algorithm | Purpose | Only entry point |
 |---|---|---|---|
 | `chain-account/` | sr25519 | extrinsic signing, HTTP write-body signing | `keys::sign_extrinsic` |
-| `participant-did/` | ed25519 | participant `did:web` assertion signing | `keys::sign_participant_assertion_inner` |
+| `participant-did/` | ed25519 | participant assertion signing (legacy/generic) | `keys::sign_participant_assertion_inner` |
+| `service-did/` | ed25519 | service instance identity (ServiceDID) | service identity signing entry point |
+| `issuer-did/` | ed25519 | service anchor issuer (IssuerDID); also a service participant DID/key when the participant controller is IssuerDID (D5) | issuer/participant signing entry point |
+| `attestation/` | ed25519 | chain-owner G8 attestation signer | attestation signing entry point |
 
 Both entry points validate the prefix **before** calling the vault and return
 `KeyNamespaceViolation` on mismatch. `keyvault-core` independently validates namespace and
@@ -945,3 +949,259 @@ targets for the next `chain-sdk` release, not claims about v0.1.1.
 
 Acceptance for T1–T10 will be added to §11 when the target release is cut. The M3 target
 version is **v0.2.0 (recommended)**; the current released version remains v0.1.1.
+
+## 15. M3 Self Identity supplement (normative)
+
+This supplement is normative for chain-sdk v0.3.0. It implements the service-side extension
+of did-sdk's `SelfIdentityManager`; governance-specific registration remains in
+`chain-owner-sdk`.
+
+### 15.1 Ownership and boundaries
+
+- `chain-sdk` owns the service-side `ServiceIdentityManager`, service/anchor issuer runtime
+  types, service binding verification, and leader/issuer-facing interfaces.
+- `chain-owner-sdk` owns governance: platform-authority approval, service registry records and
+  registration/revocation of ServiceID/ServiceDID/IssuerDID. Applications access service
+  identity through chain-sdk/chain-owner-sdk, never through a private registry.
+- Key/DID generation, loading, rotation, revocation, history and backup are performed by
+  `did_sdk::SelfIdentityManager`; chain-sdk must not create or manage a second seed store.
+- `ServiceDID` and `IssuerDID` use `service-did/` and `issuer-did/` KeyVault namespaces.
+- The G8 attestation signer uses `attestation/` and is independent of `issuer-did/`.
+
+### 15.2 Service identity types
+
+```rust
+pub enum ServiceKind { BaseGateway, AdvancedPlatform, ChainOwner }
+pub enum ServiceDidRole { Service, Issuer }
+pub enum ServiceDidState { Active, Revoked, Expired }
+
+pub struct ServiceDidBinding {
+    pub service_id: String,
+    pub did: String,
+    pub role: ServiceDidRole,
+    pub state: ServiceDidState,
+    pub authority: String,       // SS58 authority identifier
+    pub epoch: u64,
+    pub valid_from: u64,
+    pub valid_until: Option<u64>,
+}
+
+pub struct ServiceIdentity {
+    pub service_id: String,
+    pub service_kind: ServiceKind,
+    pub service_dids: Vec<ServiceDidBinding>,
+    pub issuer_did: Option<ServiceDidBinding>,
+    pub state: ServiceIdentityState,
+}
+
+pub enum ServiceIdentityState { Active, Suspended, Revoked }
+
+pub struct ServiceBindingVerification {
+    pub valid: bool,
+    pub reason: Option<String>,
+}
+```
+
+- `ServiceID` is the stable existing system_id/platform_id/service_id (D13).
+- `ServiceDID` is a per-instance identity; multiple active ServiceDID entries are part of
+  the frozen data model, but this M3 delivery does not implement HA execution (D8).
+- `IssuerDID` is a per-ServiceID issuer identity; it is unique among active entries.
+- `issuer_did` must never be filled with a ServiceDID.
+- Bindings carry authority/epoch/validity; both chain-sdk and chain-owner-sdk validate the
+  unified `SelfIdentityBinding-v1` credential (D15).
+
+### 15.3 `ServiceIdentityManager`
+
+```rust
+pub struct ServiceIdentityManager { /* did-sdk self identities + registry */ }
+
+impl ServiceIdentityManager {
+    pub fn new(
+        service_dids: Arc<did_sdk::SelfIdentityManager>,
+        issuer_dids: Arc<did_sdk::SelfIdentityManager>,
+        registry: Arc<dyn ServiceIdentityRegistry>,
+    ) -> Self;
+
+    pub async fn service_identity(&self, service_id: &str)
+        -> Result<ServiceIdentity, ChainSdkError>;
+    pub async fn active_service_dids(&self, service_id: &str)
+        -> Result<Vec<ServiceDidBinding>, ChainSdkError>;
+    pub async fn issuer_did(&self, service_id: &str)
+        -> Result<Option<ServiceDidBinding>, ChainSdkError>;
+    pub async fn verify_service_binding(
+        &self,
+        service_id: &str,
+        did: &str,
+        credential: &[u8],
+    ) -> Result<ServiceBindingVerification, ChainSdkError>;
+    pub async fn generate_local_service_did(&self, label: Option<&str>)
+        -> Result<did_sdk::SelfIdentity, ChainSdkError>;
+    pub async fn generate_local_issuer_did(&self, label: Option<&str>)
+        -> Result<did_sdk::SelfIdentity, ChainSdkError>;
+}
+
+#[async_trait]
+pub trait ServiceIdentityRegistry: Send + Sync {
+    async fn service_identity(&self, service_id: &str)
+        -> Result<ServiceIdentity, ChainSdkError>;
+    async fn verify_delegation(&self, credential: &[u8])
+        -> Result<ServiceBindingVerification, ChainSdkError>;
+}
+```
+
+- `generate_local_service_did`/`generate_local_issuer_did` call did-sdk's lifecycle; they do
+  not write registry entries. Registration is chain-owner-sdk governance.
+- `verify_service_binding`/`verify_delegation` verify the unified SS58-signed credential and
+  check service/role/scope/epoch/validity/revocation.
+- `ServiceIdentityRegistry` is implemented by the chain-owner-backed service registry/read
+  path; applications do not implement their own registry. `CentralizedChainSdk` implements it
+  by reading `/services/{service_id}` and matching the active binding; Mock callers may inject a
+  registry for tests.
+- The service identity manager must reject an `IssuerDID` used as a ServiceDID, and a ServiceDID
+  used as issuer.
+
+### 15.4 Unified credential and authority
+
+`SelfIdentityBinding-v1` is the single service-binding credential (D15). It is defined here and
+re-exported/used by chain-owner-sdk; did-sdk's `SelfIdentityBindingProvider` consumes it as an
+opaque credential.
+
+```rust
+pub struct SelfIdentityBinding {
+    pub version: u8,             // 1
+    pub binding_id: String,
+    pub service_id: String,
+    pub subject_did: String,
+    pub subject_kind: String,    // "service_did" | "issuer_did"
+    pub roles: Vec<String>,      // sorted, may be empty
+    pub scope_kind: String,      // "system" | "platform" | "chain_owner"
+    pub scope_id: String,
+    pub authority_kind: String,  // "chain_account"
+    pub authority: String,       // SS58
+    pub issued_at: u64,
+    pub valid_from: u64,
+    pub valid_until: Option<u64>,
+    pub epoch: u64,
+    pub signature: String,       // lowercase hex
+}
+```
+
+Canonical signing preimage:
+
+```text
+SelfIdentityBinding-v1
+{binding_id or nonce}
+{service_id}
+{subject_did}
+{subject_kind}          -- service_did | issuer_did
+{roles}                 -- sorted comma-separated, may be empty
+{scope_kind}            -- system | platform | chain_owner
+{scope_id}
+{authority_kind}        -- chain_account (D3)
+{authority}             -- SS58
+{issued_at}
+{valid_from}
+{valid_until}           -- 0 = no expiry
+{epoch}
+```
+
+- Signature: `Sr25519` over the canonical line preimage, lowercase hex; authority is the
+  chain-owner root or a platform authority approved by root/governance.
+- `did-sdk` does not parse the credential; chain-sdk/chain-owner-sdk verify it. There is no
+  second did-sdk credential signature format.
+- G8 `AnchorAttestation-v1` is a separate proof; it is not a service binding credential.
+
+### 15.5 AnchorRecord service_id
+
+- `AnchorRecord.service_id: Option<String>` is added now (D11).
+- AIMail M3 anchor types (`EmailBinding`, `KeyEncryption`, `DomainControl`) require
+  `service_id` at create; generic chain-owner anchors may omit it.
+- `AnchorCreateOptions.service_id` is the create-side field.
+- `service_id` is an authority-validated metadata field and is included in the G8
+  `anchor_json`; it does not change existing payload preimages or `payload_hash` in this
+  version. If a future protocol requires cryptographic binding of service_id, that requires a
+  separate versioned preimage change.
+- chain-owner must validate that the issuer/authority is allowed for the ServiceID; an
+  unregistered or revoked service binding is rejected.
+
+### 15.6 G8 signer
+
+- G8 attestation signer is a dedicated did:key in the `attestation/` namespace.
+- It is independent of the chain-owner IssuerDID, ServiceDID, and chain account; it must not be
+  reused for anchor issuance or service authentication.
+- `attestation_trust_root` pins the dedicated signer DID; rotation requires an explicit trust
+  root update.
+
+### 15.7 HA/client binding reserved interfaces (D8/D16)
+
+The following types are frozen for future use and **must not be implemented in this M3
+supplement**:
+
+```rust
+pub enum ServiceBindingState { Active, Draining, Migrating, Revoked }
+
+pub struct ServiceInstanceBinding {
+    pub service_id: String,
+    pub service_did: String,
+    pub state: ServiceBindingState,
+    pub session_epoch: u64,
+}
+
+pub struct ClientServiceBinding {
+    pub client_id: String,             // opaque; AIMail uses AimailClientId
+    pub service_id: String,
+    pub instance_service_did: String,
+    pub state: ServiceBindingState,
+    pub session_epoch: u64,
+}
+```
+
+- No leader-election/HA/client binding implementation is delivered in this version.
+- Same ServiceID instance changes do not migrate resources; cross-ServiceID migration is a
+  business operation outside this contract.
+
+### 15.8 Issuer role and forwarding (D4)
+
+- Only the leader instance may load or use the IssuerDID private key; follower instances must
+  not generate, load or sign with the IssuerDID key.
+- Leader election and fencing are cluster/service-runtime responsibilities (Gateway/Advanced);
+  `chain-sdk` exposes the role binding but does not elect a leader in this M3 supplement.
+- The target runtime interface is:
+
+```rust
+pub enum IssuerInstanceRole { Leader, Follower }
+
+pub struct IssuerInstance {
+    pub service_id: String,
+    pub issuer_did: String,
+    pub role: IssuerInstanceRole,
+    pub epoch: u64,
+}
+
+#[async_trait]
+pub trait IssuerSigner: Send + Sync {
+    async fn sign_issuer_payload(
+        &self,
+        service_id: &str,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, ChainSdkError>;
+}
+```
+
+- The leader implements `IssuerSigner` locally with the `issuer-did/` key; a follower uses a
+  configured issuer-signing forwarder. The forwarding transport/authentication is a service
+  runtime concern, but must carry service_id, issuer_did, epoch and replay protection and must
+  never copy the issuer seed.
+- IssuerDID rotation/new leader requires chain-owner authority update; multi-instance signing
+  without fencing/epoch is rejected. No HA implementation is delivered in this M3 supplement.
+
+### 15.9 Acceptance
+
+- ServiceID/ServiceDID/IssuerDID binding and role separation tests;
+- unified `SelfIdentityBinding-v1` SS58 signature, authority/scope/epoch/expiry/revocation
+  negative tests;
+- no duplicate key lifecycle; all local DID operations delegate to did-sdk;
+- `AnchorRecord.service_id` create/read/G8 tests and rejection of unregistered/revoked service;
+- independent G8 did:key/trust-root tests;
+- reserved HA/client binding types compile and are not implemented;
+- no application-private service registry path.

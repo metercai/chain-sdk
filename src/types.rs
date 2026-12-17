@@ -104,6 +104,9 @@ pub struct AnchorCreateOptions {
     /// Optional public payload (for example KeyEncryption `enc_pub_b64`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_payload: Option<serde_json::Value>,
+    /// Stable ServiceID for this anchor (M3 Self Identity supplement; AIMail M3 anchors require it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
 }
 
 /// Attested anchor response; `anchor_json` is the exact UTF-8 anchor JSON.
@@ -146,6 +149,9 @@ pub struct AnchorRecord {
     /// Optional public payload (for example KeyEncryption `enc_pub_b64`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_payload: Option<serde_json::Value>,
+    /// Stable ServiceID for this anchor (M3 Self Identity supplement).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
 }
 
 /// 链上 DID 记录。
