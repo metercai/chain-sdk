@@ -12,7 +12,7 @@ use chain_sdk::{
     AnchorType, CentralizedChainSdk, ChainSdk, ChainSdkError,
     build_centralized_chain_sdk_with_vault,
 };
-use keyvault_core::{KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore};
+use did_sdk::keyvault_core::{KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};

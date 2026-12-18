@@ -15,15 +15,15 @@
 > - 本地门禁：122 个测试通过；`cargo fmt --check`、`cargo clippy -D warnings` 干净
 > - CI：`ci` / `rust-musl` / `consistency` / `roles` 四个 workflow 全绿
 > - did-sdk contract: [DidSdk Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md)
-> - 依赖：v0.1.1 tag 固定 **did-sdk/keyvault v0.2.1**；M3 目标已切到单一 did-sdk 0.3.0
->   base（开发期使用 sibling path，待 v0.3.0 tag 后切回版本 pin）。
+> - 依赖：`did-sdk` 是唯一外部基础 SDK 依赖；`keyvault-core` 是 did-sdk 内部模块，
+>   经 `did_sdk::keyvault_core` 使用，不单独声明依赖。
 >   `Disclosure` / `verify_vp` / `VP-SD-v1` 对齐，VC 哈希复用 did-sdk 公开 API
 
 | 项目 | 内容 |
 |---|---|
 | 仓库 | [`metercai/chain-sdk`](https://github.com/metercai/chain-sdk)（`main` 已推送，4 个 workflow 全绿） |
 | 语言 | Rust 1.88.0（`edition 2024`，`resolver = "3"`） |
-| 依赖 | `keyvault-core` / `did-sdk` 均为**外部依赖**；M3 target 为 did-sdk 0.3.0 统一基础 SDK |
+| 依赖 | `did-sdk` 是外部基础 SDK；`keyvault-core` 是其内部模块，通过 `did_sdk::keyvault_core` 使用 |
 | 跨平台 | 四目标矩阵，统一由 GitHub Actions runner 编译 |
 | 绑定 | **不提供** Python / Node / WASM 绑定 |
 
@@ -37,8 +37,8 @@ chain-owner-sdk（治理：注册参与方 / 注册锚定类型 / 委托锚定�
         ▼
 chain-sdk（本仓库：did-sdk 服务侧超集；锚定读、锚定写、参与方查询、DID 解析、断言签名）
         │ 依赖
-        ├── did-sdk（DID 方法 + VC 钱包；无链上查询、无 subxt）
-        └── keyvault-core（KeyVault trait / FileKeystore / MemoryKeystore）
+        └── did-sdk（DID 方法 + VC 钱包；无链上查询、无 subxt）
+              └── keyvault-core（KeyVault trait / FileKeystore / MemoryKeystore）
 ```
 
 - **锚定查询在本 crate**：`get_anchor` / `list_anchors` 是验证方核对锚定状态的入口；

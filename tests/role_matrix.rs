@@ -13,7 +13,7 @@ use chain_sdk::config::{
     SdkRole, build_chain_sdk, build_mock_chain_sdk_with_state,
 };
 use chain_sdk::{AnchorType, AssertionPurpose, ChainSdk, ChainSdkError, MockState};
-use keyvault_core::{FileKeystore, KeyAlgorithm, KeyNamespace, KeyVault};
+use did_sdk::keyvault_core::{FileKeystore, KeyAlgorithm, KeyNamespace, KeyVault};
 use secrecy::SecretString;
 use serde_json::json;
 use wiremock::matchers::{method, path};

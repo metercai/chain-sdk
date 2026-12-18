@@ -43,7 +43,7 @@ fn payload_hash_matches_did_sdk() {
 #[test]
 fn vc_signing_input_matches_did_sdk_hash() {
     let vc = credential();
-    let expected = keyvault_core::signing_input::issued_vc_v1(
+    let expected = did_sdk::keyvault_core::signing_input::issued_vc_v1(
         &vc.issuer,
         "did:key:zHolder",
         "IDCardVC",
@@ -61,7 +61,7 @@ fn vp_signing_input_matches_did_sdk_hashes() {
         value: json!("Alice"),
     }];
     let disclosures_hash = hex::encode(Sha256::digest(serde_json::to_vec(&disclosures).unwrap()));
-    let expected = keyvault_core::signing_input::vp_sd_v1(
+    let expected = did_sdk::keyvault_core::signing_input::vp_sd_v1(
         "did:key:zHolder",
         "challenge",
         "verifier.example.com",

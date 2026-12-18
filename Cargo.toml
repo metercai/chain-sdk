@@ -24,9 +24,9 @@ license = "Apache-2.0"
 repository = "https://github.com/metercai/chain-sdk"
 
 [workspace.dependencies]
-# M3 supplement: single DidSdk, fixed to the released v0.4.0.
+# did-sdk is the base SDK; its internal keyvault-core module is consumed through
+# did_sdk::keyvault_core, never as a separate dependency.
 did-sdk = { git = "https://github.com/metercai/did-sdk", tag = "v0.4.0" }
-keyvault-core = { git = "https://github.com/metercai/did-sdk", tag = "v0.4.0", package = "keyvault-core" }
 
 async-trait = "0.1.91"
 async-lock = "3"
@@ -62,7 +62,6 @@ temp-env = "0.3"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dependencies]
-keyvault-core = { workspace = true }
 did-sdk = { workspace = true }
 async-trait = { workspace = true }
 async-lock = { workspace = true }

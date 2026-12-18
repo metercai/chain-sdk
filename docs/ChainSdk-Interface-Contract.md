@@ -13,7 +13,7 @@
 | Project | Document |
 |---|---|
 | did-sdk | [DidSdk Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) |
-| keyvault-core | [KeyVaultCore Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/KeyVaultCore-Interface-Contract.md) |
+| keyvault-core | Internal module of did-sdk; see [DidSdk Interface Contract §3](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md#3-keyvaultcore-internal-module-contract) |
 | selective disclosure | [Selective Disclosure Interop](https://github.com/metercai/did-sdk/blob/main/docs/selective-disclosure-interop.md) |
 
 ---
@@ -45,8 +45,8 @@ chain-owner-sdk          governance: register_participant, update_operator,
 chain-sdk                service superset: did-sdk base + did:web + participant/service signing
                          + service VC assembly + anchor/participant access + events
         │ includes
-        ├── did-sdk v0.3        DID methods (did:key/did:peer) + VC wallet + SD/VC verification
-        └── keyvault-core v0.3  KeyVault trait, FileKeystore, crypto primitives
+        └── did-sdk             DID methods (did:key/did:peer) + VC wallet + SD/VC verification
+              └── keyvault-core internal: KeyVault trait, FileKeystore, crypto primitives
 ```
 
 | Concern | Owner |
@@ -56,7 +56,7 @@ chain-sdk                service superset: did-sdk base + did:web + participant/
 | Participant registration / operator rotation / anchor-type registration / delegated-anchor submission | `chain-owner-sdk` |
 | VC wallet, disclosure storage, holder presentation (`VP`), base VC/VP verification | **did-sdk base** (included by chain-sdk) |
 | `did:web` resolution/signing, participant/issuer DID, service VC assembly | **chain-sdk service extension** |
-| Private keys | `keyvault-core` (never exported) |
+| Private keys | `keyvault-core` (internal to did-sdk; never exported) |
 | `subxt` | **chain-sdk only** |
 
 **R1 boundary (normative).** `did-sdk` has no `Chain` backend, no `get_anchor`, no `did:web` and
@@ -92,10 +92,12 @@ Rules:
    directly. It obtains chain-derived anchors/records through its **gateway**, which embeds
    `chain-sdk` and is the service-side access proxy. The gateway is an access proxy, not the
    anchor authority.
-3. `chain-sdk` must **re-export the `did-sdk` and `keyvault-core` surfaces used by its public
-   API** (at minimum the crate roots and any types named in `ChainSdk`/`SelectiveDisclosure`
-   signatures). Downstream `chain-owner-sdk`, services and gateways must not add a second
-   independently-versioned `did-sdk`/`keyvault-core` dependency.
+3. `chain-sdk` must **re-export the `did-sdk` crate and the `did-sdk::keyvault_core` surface
+   used by its public API** (at minimum the crate roots and any types named in
+   `ChainSdk`/`SelectiveDisclosure` signatures). `keyvault-core` is an internal module of
+   did-sdk and is consumed through that path, never as a separate dependency. Downstream
+   `chain-owner-sdk`, services and gateways must not add a second independently-versioned
+   `did-sdk` dependency.
 4. `chain-sdk` must not depend on `chain-owner-sdk` or `chain-owner`; the dependency direction is
    strictly one-way.
 5. Gateway-proxied anchor reads must remain distinguishable from authoritative anchor storage.
@@ -793,8 +795,8 @@ Cross-compilation is performed **only on GitHub Actions runners**. Toolchain: Ru
   as the rustls provider (pure Rust + assembly, no system library).
 - Forbidden: `native-tls`, `openssl`, non-bundled `-sys` dependencies.
 - `subxt` exists only in `chain-sdk`; `did-sdk`'s dependency tree must not contain it (R1).
-- `keyvault-core` and `did-sdk` are external git dependencies: **v0.1.1 pin `v0.2.1`; current
-  HEAD pins `did-sdk 0.3.0` (rev `c2c69ce`)**; the M3 target line is v0.3.0.
+- `did-sdk` is the external base dependency; `keyvault-core` is its internal module and is consumed
+  only through `did_sdk::keyvault_core` (re-exported by `chain-sdk` for chain-owner consumers).
 - `Cargo.lock` is committed and CI runs with `--locked`.
 
 ### 9.3 CI
@@ -936,11 +938,11 @@ targets for the next `chain-sdk` release, not claims about v0.1.1.
 
 | ID | Change | Reason / status |
 |---|---|---|
-| T1 | Re-export `did_sdk` and `keyvault_core` (or the exact surfaces used by public signatures); make `SdDisclosure`/`SdPresentation` and any did-sdk-typed APIs reachable through `chain_sdk` | Enforce the §1.4 nesting; remove direct did-sdk/keyvault dependencies from `chain-owner-sdk` and the centralized service. Current gap: `chain-sdk` public API uses did-sdk types but does not re-export the crate; `chain-owner-sdk` adds a direct did-sdk dependency and re-exports it. |
+| T1 | Re-export `did_sdk` and the `did_sdk::keyvault_core` surface used by public signatures; make `SdDisclosure`/`SdPresentation` and any did-sdk-typed APIs reachable through `chain_sdk` | Enforce the §1.4 nesting. Implemented: `chain-sdk` re-exports `did_sdk` and `did_sdk::keyvault_core`; `chain-owner-sdk` and the centralized service consume only `chain-sdk` re-exports and have no direct did-sdk/keyvault-core dependency. |
 | T2 | Add `AnchorType::KeyEncryption` as a first-class variant | AIMail's `KeyEncryption` anchor must not be a `Custom` workaround; current `AnchorType` has no `KeyEncryption`. M3 emits `KeyEncryption` and requires root registration. |
 | T3 | Add optional `AnchorRecord.public_payload` (and corresponding create/read support) | KeyEncryption `enc_pub` must be readable through chain-sdk/chain-owner, verified by payload_hash; current record has only payload_hash. |
 | T4 | Define a verifiable anchor read for gateway-proxied reads (G8, owner decision = A) | **Required.** Current `get_anchor`/Centralized GET returns unsigned `AnchorRecord`; a gateway proxy could alter/replay it. Target: add `AttestedAnchor { anchor_json, proof }`, where `anchor_json` is the exact UTF-8 anchor JSON and `proof = {version:1, nonce, attested_at, signer (did:key), signature (lowercase hex)}`; signature is Ed25519 over `AnchorAttestation-v1\n{nonce}\n{attested_at}\n{anchor_json}`. `nonce` is a fresh 32-byte base64url string generated by the SDK and passed unchanged through the gateway. `get_anchor_attested(anchor_id, nonce)` and the chain-owner endpoint are implemented; chain-sdk also provides `verify_attested_anchor` and optional `attestation_trust_root` config. Pinning/verification in the consuming AIMail/gateway path is still pending. Unsigned `get_anchor` remains internal/admin, not for SDK verification. M4 replaces/extends with chain proof. |
-| T5 | Add an attestation/dependency version matrix | Pin did-sdk 0.3.0, keyvault-core 0.3.0; did-sdk 0.3.0 is the unified base SDK (no Client/Server modes); release chain-sdk v0.2.0 and update chain-owner to the same line. Re-export `did_sdk` and `keyvault_core` for chain-owner consumers. |
+| T5 | Add an attestation/dependency version matrix | Pin one did-sdk base line; `keyvault-core` ships as an internal module, not a separate pin. Re-export `did_sdk` and `did_sdk::keyvault_core` for chain-owner consumers. |
 | T6 | Gateway proxy semantics (no new chain-sdk method required) | `chain-sdk` remains the service-side access layer embedded by the gateway; user-side did-sdk reaches chain-derived data only via the gateway. Document that the gateway is not the anchor authority. |
 | T7 | Domain-scoped anchor subject (G9, owner decision = A) | Add `AnchorSubject` JSON `{"kind":"Email","value":"..."}` or `{"kind":"Domain","value":"..."}` and optional `AnchorRecord.subject`; add scoped create path. For EmailBinding/KeyEncryption require email subject; DomainControl require domain subject; chain-owner checks the subject domain against the issuer's `authorized_domains` (empty = no scoped domain permission) and returns 403 `DOMAIN_NOT_AUTHORIZED`. Subject is issuer-declared; chain-owner does not parse the mail preimage (residual issuer trust is explicit). Scoped create API: `create_anchor_with_options(anchor_type, payload_hash, valid_until, AnchorCreateOptions { subject, public_payload })`; the legacy `create_anchor` delegates with defaults until callers move. |
 | T8 | Freeze validation before implementation | Add compile/wire/integration conformance tests required by AIMail M3 spec validation gate: dependency line, API signatures, attested-anchor tamper/replay, domain negative cases, payload hash. Contract freezes only after these pass across the three repos. |

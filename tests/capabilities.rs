@@ -37,7 +37,7 @@ fn config(role: SdkRole) -> ChainSdkConfig {
 async fn verifier_resolves_did_key_without_vault() {
     let sdk = build_chain_sdk(&config(SdkRole::Verifier)).unwrap();
     let public = [7u8; 32];
-    let did = keyvault_core::crypto::encode_did_key(&public);
+    let did = did_sdk::keyvault_core::crypto::encode_did_key(&public);
     let resolved = sdk.resolve_did_key(&did).unwrap();
     assert_eq!(resolved.0, public);
 }

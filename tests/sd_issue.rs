@@ -14,7 +14,7 @@ use chain_sdk::{
     AnchorType, ChainSdk, MockChainSdk, MockState, SdDisclosure, SelectiveDisclosure,
     build_mock_chain_sdk_with_state,
 };
-use keyvault_core::{FileKeystore, KeyAlgorithm, KeyNamespace, KeyVault, PublicKey};
+use did_sdk::keyvault_core::{FileKeystore, KeyAlgorithm, KeyNamespace, KeyVault, PublicKey};
 use secrecy::SecretString;
 
 fn temp_vc_path() -> std::path::PathBuf {
@@ -45,7 +45,7 @@ pub(crate) async fn issuer_sdk() -> (tempfile::TempDir, Arc<MockChainSdk>) {
         PublicKey::Sr25519(_) => panic!("participant-did key must be ed25519"),
     };
     drop(vault);
-    let issuer_did = keyvault_core::crypto::encode_did_key(&did_public);
+    let issuer_did = did_sdk::keyvault_core::crypto::encode_did_key(&did_public);
 
     let config = ChainSdkConfig {
         mode: ChainSdkMode::Mock,
@@ -98,7 +98,7 @@ pub(crate) fn id_card_request(subject: &str) -> SdIssueRequest {
 #[tokio::test]
 async fn issue_builds_sd_array_and_disclosures() {
     let (_dir, sdk) = issuer_sdk().await;
-    let holder = keyvault_core::crypto::encode_did_key(&[9u8; 32]);
+    let holder = did_sdk::keyvault_core::crypto::encode_did_key(&[9u8; 32]);
     let issued = sdk
         .issue_sd_credential(id_card_request(&holder))
         .await
@@ -156,7 +156,7 @@ async fn issue_builds_sd_array_and_disclosures() {
 #[tokio::test]
 async fn salts_are_independent_across_credentials() {
     let (_dir, sdk) = issuer_sdk().await;
-    let holder = keyvault_core::crypto::encode_did_key(&[8u8; 32]);
+    let holder = did_sdk::keyvault_core::crypto::encode_did_key(&[8u8; 32]);
     let first = sdk
         .issue_sd_credential(id_card_request(&holder))
         .await

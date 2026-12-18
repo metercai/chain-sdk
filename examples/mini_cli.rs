@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chain_sdk::config::{ConfigOverrides, build_key_vault, resolve_config};
 use chain_sdk::did_sdk::SelfIdentityManager;
 use chain_sdk::{AnchorType, SelfIdentityBinding, ServiceDidRole, build_chain_sdk};
-use keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
+use did_sdk::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 

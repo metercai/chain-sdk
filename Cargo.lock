@@ -253,7 +253,6 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "hex",
- "keyvault-core",
  "reqwest",
  "secrecy",
  "serde",

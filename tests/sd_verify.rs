@@ -14,10 +14,10 @@ use chain_sdk::{
     AnchorType, ChainSdk, ChainSdkError, MockChainSdk, MockState, SelectiveDisclosure,
     build_mock_chain_sdk_with_state,
 };
-use did_sdk::{Proof, VerifiableCredential, VerifiablePresentation};
-use keyvault_core::{
+use did_sdk::keyvault_core::{
     FileKeystore, KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
 };
+use did_sdk::{Proof, VerifiableCredential, VerifiablePresentation};
 use secrecy::SecretString;
 
 const CHALLENGE: &str = "challenge-1";
@@ -51,7 +51,7 @@ async fn issuer_sdk() -> (tempfile::TempDir, Arc<MockChainSdk>) {
         PublicKey::Sr25519(_) => panic!("participant-did key must be ed25519"),
     };
     drop(vault);
-    let issuer_did = keyvault_core::crypto::encode_did_key(&did_public);
+    let issuer_did = did_sdk::keyvault_core::crypto::encode_did_key(&did_public);
 
     let config = ChainSdkConfig {
         mode: ChainSdkMode::Mock,
@@ -117,7 +117,7 @@ async fn holder() -> Holder {
         PublicKey::Ed25519(bytes) => bytes,
         PublicKey::Sr25519(_) => panic!("holder key must be ed25519"),
     };
-    let did = keyvault_core::crypto::encode_did_key(&public);
+    let did = did_sdk::keyvault_core::crypto::encode_did_key(&public);
     Holder { vault, key, did }
 }
 

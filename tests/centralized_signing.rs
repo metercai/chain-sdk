@@ -13,7 +13,7 @@ use chain_sdk::config::{
     SdkRole, build_centralized_chain_sdk,
 };
 use chain_sdk::{AnchorType, ChainSdk, ChainSdkError};
-use keyvault_core::{FileKeystore, KeyAlgorithm, KeyNamespace, KeyVault, PublicKey};
+use did_sdk::keyvault_core::{FileKeystore, KeyAlgorithm, KeyNamespace, KeyVault, PublicKey};
 use secrecy::SecretString;
 use serde_json::Value;
 use wiremock::matchers::{method, path};
@@ -187,7 +187,7 @@ async fn create_anchor_signs_canonical_request() {
 
     let payload = format!("create_anchor\n{canonical}");
     assert!(
-        keyvault_core::crypto::sr25519::verify(
+        did_sdk::keyvault_core::crypto::sr25519::verify(
             &fixture.chain_public,
             payload.as_bytes(),
             &signature

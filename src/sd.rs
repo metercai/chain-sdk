@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-use keyvault_core::signing_input::{issued_vc_v1, vp_sd_v1};
+use did_sdk::keyvault_core::signing_input::{issued_vc_v1, vp_sd_v1};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 

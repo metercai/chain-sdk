@@ -66,9 +66,9 @@ pub use config::{
 };
 pub use did::{resolve_did_key, verify_did_key_signature, verify_ed25519};
 pub use did_sdk;
+pub use did_sdk::keyvault_core;
 pub use error::ChainSdkError;
 pub use events::{EventData, Unsubscribe};
-pub use keyvault_core;
 pub use mock::{FailureRule, MockChainSdk, MockState, MockStateHandle};
 pub use sd::{
     SdDisclosure, SdExpected, SdIssueRequest, SdIssuedCredential, SdPresentation,
@@ -93,7 +93,7 @@ pub use types::{
 /// - `config` / `role`：构造时快照，运行期不变。
 pub(crate) struct SdkCore {
     /// 密钥库（仅 Issuer）。
-    pub(crate) vault: Option<Arc<dyn keyvault_core::KeyVault>>,
+    pub(crate) vault: Option<Arc<dyn did_sdk::keyvault_core::KeyVault>>,
     /// DID 解析适配器（两角色都装配，S17）。
     pub(crate) did: Option<Arc<dyn crate::did_adapter::DidPort>>,
     /// 构造配置。

@@ -1,7 +1,7 @@
 //! 统一错误类型与 `keyvault-core` 错误映射。
 //!
 //! **映射必须唯一**：所有后端只通过 `map_vault_err` 把
-//! `keyvault_core::KeyVaultError` 转成 [`ChainSdkError`]，不得各自 `match`。
+//! `did_sdk::keyvault_core::KeyVaultError` 转成 [`ChainSdkError`]，不得各自 `match`。
 
 use crate::types::AnchorType;
 
@@ -91,14 +91,14 @@ pub enum ChainSdkError {
     Unsupported(String),
 }
 
-/// 把 [`keyvault_core::KeyVaultError`] 映射为 [`ChainSdkError`]。
+/// 把 [`did_sdk::keyvault_core::KeyVaultError`] 映射为 [`ChainSdkError`]。
 ///
 /// 注意：`keyvault-core` 0.1.0 的 `KeyVaultError` 比规格书多两个变体
 /// （`NamespaceViolation` / `AlgorithmMismatch`），此处完整覆盖，避免
 /// 非穷尽匹配编译失败。
 #[allow(dead_code)] // P0 起由 keys.rs 与三个后端统一使用。
-pub(crate) fn map_vault_err(error: keyvault_core::KeyVaultError) -> ChainSdkError {
-    use keyvault_core::KeyVaultError as KE;
+pub(crate) fn map_vault_err(error: did_sdk::keyvault_core::KeyVaultError) -> ChainSdkError {
+    use did_sdk::keyvault_core::KeyVaultError as KE;
     match error {
         KE::KeyNotFound(message) => {
             ChainSdkError::SignerUnavailable(format!("key not found: {message}"))

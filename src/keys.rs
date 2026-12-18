@@ -14,7 +14,7 @@
 //! [`sign_extrinsic`] 是公开的底层原语；调用方必须自行完成治理层鉴权。
 //! `chain-sdk` 的三个后端在调用前都会先执行角色门禁。
 
-use keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
+use did_sdk::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
 
 use crate::config::KeyVaultKeys;
 use crate::error::ChainSdkError;
@@ -132,7 +132,7 @@ pub async fn sign_participant_assertion_inner(
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use keyvault_core::{KeyId, KeyVault};
+    use did_sdk::keyvault_core::{KeyId, KeyVault};
 
     use super::{load_keys, sign_extrinsic, sign_participant_assertion_inner};
     use crate::ChainSdkError;
@@ -141,7 +141,7 @@ mod tests {
 
     #[test]
     fn load_keys_rejects_unknown_prefix() {
-        let vault = keyvault_core::MemoryKeystore::new();
+        let vault = did_sdk::keyvault_core::MemoryKeystore::new();
         let keys = KeyVaultKeys {
             operator: "not-a-namespace/key".into(),
             participant_did: "participant-did/ok".into(),
@@ -154,7 +154,7 @@ mod tests {
 
     #[tokio::test]
     async fn sign_extrinsic_rejects_participant_did_namespace() {
-        let vault = keyvault_core::MemoryKeystore::new();
+        let vault = did_sdk::keyvault_core::MemoryKeystore::new();
         let bad = KeyId(format!("{}foo", super::PARTICIPANT_DID_PREFIX));
         assert!(matches!(
             sign_extrinsic(&vault, &bad, b"payload").await,
@@ -164,7 +164,7 @@ mod tests {
 
     #[tokio::test]
     async fn sign_participant_assertion_rejects_chain_account_namespace() {
-        let vault = keyvault_core::MemoryKeystore::new();
+        let vault = did_sdk::keyvault_core::MemoryKeystore::new();
         let bad = KeyId(format!("{}operator-1", super::CHAIN_ACCOUNT_PREFIX));
         assert!(matches!(
             sign_participant_assertion_inner(
@@ -180,9 +180,9 @@ mod tests {
 
     #[tokio::test]
     async fn signing_succeeds_with_generated_keys() {
-        use keyvault_core::{KeyAlgorithm, KeyNamespace};
+        use did_sdk::keyvault_core::{KeyAlgorithm, KeyNamespace};
 
-        let vault = keyvault_core::MemoryKeystore::new();
+        let vault = did_sdk::keyvault_core::MemoryKeystore::new();
         let chain = vault
             .generate(KeyNamespace::ChainAccount, KeyAlgorithm::Sr25519)
             .await

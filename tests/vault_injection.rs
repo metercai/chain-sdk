@@ -17,7 +17,7 @@ use chain_sdk::{
     AssertionPurpose, ChainSdk, ChainSdkError, build_chain_sdk_with_vault,
     build_mock_chain_sdk_with_vault,
 };
-use keyvault_core::{FileKeystore, KeyAlgorithm, KeyNamespace, KeyVault};
+use did_sdk::keyvault_core::{FileKeystore, KeyAlgorithm, KeyNamespace, KeyVault};
 use secrecy::SecretString;
 
 const SELF_DID: &str = "did:web:mail.example.com:issuer";

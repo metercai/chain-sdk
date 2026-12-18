@@ -16,7 +16,9 @@ use chain_sdk::keys::{
     CHAIN_ACCOUNT_PREFIX, PARTICIPANT_DID_PREFIX, sign_extrinsic, sign_participant_assertion_inner,
 };
 use chain_sdk::{AssertionPurpose, ChainSdkError, build_chain_sdk};
-use keyvault_core::{FileKeystore, KeyAlgorithm, KeyId, KeyNamespace, KeyVault, PublicKey};
+use did_sdk::keyvault_core::{
+    FileKeystore, KeyAlgorithm, KeyId, KeyNamespace, KeyVault, PublicKey,
+};
 use secrecy::SecretString;
 
 const SELF_DID: &str = "did:web:mail.example.com:issuer";
@@ -51,7 +53,7 @@ fn issuer_config(scheme: &str, operator: String, participant_did: String) -> Cha
 
 #[tokio::test]
 async fn sign_extrinsic_rejects_participant_did_namespace() {
-    let vault = keyvault_core::MemoryKeystore::new();
+    let vault = did_sdk::keyvault_core::MemoryKeystore::new();
     let bad = KeyId(format!("{PARTICIPANT_DID_PREFIX}foo"));
     let error = sign_extrinsic(&vault, &bad, b"payload").await.unwrap_err();
     assert!(matches!(error, ChainSdkError::KeyNamespaceViolation(_)));
@@ -59,7 +61,7 @@ async fn sign_extrinsic_rejects_participant_did_namespace() {
 
 #[tokio::test]
 async fn sign_extrinsic_rejects_unknown_namespace() {
-    let vault = keyvault_core::MemoryKeystore::new();
+    let vault = did_sdk::keyvault_core::MemoryKeystore::new();
     let bad = KeyId("other/foo".into());
     let error = sign_extrinsic(&vault, &bad, b"payload").await.unwrap_err();
     assert!(matches!(error, ChainSdkError::KeyNamespaceViolation(_)));
@@ -67,7 +69,7 @@ async fn sign_extrinsic_rejects_unknown_namespace() {
 
 #[tokio::test]
 async fn sign_participant_assertion_rejects_chain_account_namespace() {
-    let vault = keyvault_core::MemoryKeystore::new();
+    let vault = did_sdk::keyvault_core::MemoryKeystore::new();
     let bad = KeyId(format!("{CHAIN_ACCOUNT_PREFIX}operator-1"));
     let error =
         sign_participant_assertion_inner(&vault, &bad, b"payload", AssertionPurpose::VcIssuance)
@@ -170,7 +172,7 @@ async fn issuer_signs_with_file_keystore() {
         .await
         .unwrap();
     assert_eq!(signature.0.len(), 64);
-    assert!(keyvault_core::crypto::ed25519::verify(
+    assert!(did_sdk::keyvault_core::crypto::ed25519::verify(
         &did_public,
         b"payload",
         &signature.0

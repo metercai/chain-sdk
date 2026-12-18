@@ -10,10 +10,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use did_sdk::keyvault_core::{KeyVault, MemoryKeystore};
 use did_sdk::{
     DidResolver, DidSdk, DidSdkConfig, DidSdkError, build_did_sdk_with_vault_and_resolver,
 };
-use keyvault_core::{KeyVault, MemoryKeystore};
 
 use crate::config::ChainSdkConfig;
 use crate::{ChainSdkError, DidDocument, Ed25519PublicKey, VerificationMethod};
@@ -124,7 +124,7 @@ impl DidSdkAdapter {
 #[async_trait]
 impl DidPort for DidSdkAdapter {
     fn resolve_did_key(&self, did: &str) -> Result<Ed25519PublicKey, ChainSdkError> {
-        keyvault_core::crypto::decode_did_key_pubkey(did)
+        did_sdk::keyvault_core::crypto::decode_did_key_pubkey(did)
             .map(Ed25519PublicKey)
             .map_err(|error| ChainSdkError::InvalidArgument(format!("did:key: {error}")))
     }

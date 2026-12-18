@@ -8,12 +8,12 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use did_sdk::keyvault_core::KeyNamespace;
+use did_sdk::keyvault_core::crypto::{sr25519, ss58_to_account_id};
 use did_sdk::{
     SelfIdentity as DidSelfIdentity, SelfIdentityBindingProvider, SelfIdentityBindingVerification,
     SelfIdentityBindingView, SelfIdentityManager,
 };
-use keyvault_core::KeyNamespace;
-use keyvault_core::crypto::{sr25519, ss58_to_account_id};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ChainSdkError;

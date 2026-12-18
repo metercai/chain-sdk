@@ -1,6 +1,6 @@
 //! G8 attestation verification for consuming SDKs.
 
-use keyvault_core::crypto::{decode_did_key_pubkey, ed25519};
+use did_sdk::keyvault_core::crypto::{decode_did_key_pubkey, ed25519};
 
 use crate::{AnchorRecord, AttestedAnchor, ChainSdkError};
 

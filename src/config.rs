@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use keyvault_core::{FileKeystore, KeyVault, MemoryKeystore, PasswordSource, resolve_password};
+use did_sdk::keyvault_core::{
+    FileKeystore, KeyVault, MemoryKeystore, PasswordSource, resolve_password,
+};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 

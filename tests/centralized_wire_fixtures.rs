@@ -35,7 +35,7 @@ fn wire_vectors_are_canonical_and_signed() {
         let signature = hex::decode(vector["signature_hex"].as_str().unwrap()).unwrap();
         assert_eq!(signature.len(), 64);
         assert!(
-            keyvault_core::crypto::sr25519::verify(
+            did_sdk::keyvault_core::crypto::sr25519::verify(
                 &public,
                 vector["payload"].as_str().unwrap().as_bytes(),
                 &signature
