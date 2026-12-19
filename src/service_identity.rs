@@ -265,8 +265,25 @@ impl SelfIdentityBinding {
 /// Runtime service registry/verification interface.
 #[async_trait]
 pub trait ServiceIdentityRegistry: Send + Sync {
-    /// Read the service identity record.
+    /// Discovery read of the service identity; not for authorization decisions.
     async fn service_identity(&self, service_id: &str) -> Result<ServiceIdentity, ChainSdkError>;
+
+    /// Attested service-identity read (Centralized). The registry must verify
+    /// the proof against its configured trust root before returning.
+    async fn service_identity_attested(
+        &self,
+        service_id: &str,
+        nonce: &str,
+    ) -> Result<crate::AttestedService, ChainSdkError>;
+
+    /// Authenticated service-identity read for authorization decisions.
+    ///
+    /// Centralized uses a fresh nonce and verifies the chain-owner
+    /// attestation; missing trust root or invalid proof fails closed.
+    async fn service_identity_for_verification(
+        &self,
+        service_id: &str,
+    ) -> Result<ServiceIdentity, ChainSdkError>;
 
     /// Verify an authority credential (already parsed/validated by the caller).
     async fn verify_delegation(
@@ -498,7 +515,7 @@ impl ServiceIdentityManager {
         })
     }
 
-    /// Read a service identity record.
+    /// Read a service identity record for discovery/admin; not for authorization.
     pub async fn service_identity(
         &self,
         service_id: &str,
@@ -506,12 +523,25 @@ impl ServiceIdentityManager {
         self.registry.service_identity(service_id).await
     }
 
+    /// Authenticated service-identity read for authorization decisions.
+    pub async fn service_identity_for_verification(
+        &self,
+        service_id: &str,
+    ) -> Result<ServiceIdentity, ChainSdkError> {
+        self.registry
+            .service_identity_for_verification(service_id)
+            .await
+    }
+
     /// Active ServiceDID bindings.
     pub async fn active_service_dids(
         &self,
         service_id: &str,
     ) -> Result<Vec<ServiceDidBinding>, ChainSdkError> {
-        let identity = self.registry.service_identity(service_id).await?;
+        let identity = self
+            .registry
+            .service_identity_for_verification(service_id)
+            .await?;
         if identity.state != ServiceIdentityState::Active {
             return Ok(Vec::new());
         }
@@ -532,7 +562,10 @@ impl ServiceIdentityManager {
         &self,
         service_id: &str,
     ) -> Result<Option<ServiceDidBinding>, ChainSdkError> {
-        let identity = self.registry.service_identity(service_id).await?;
+        let identity = self
+            .registry
+            .service_identity_for_verification(service_id)
+            .await?;
         if identity.state != ServiceIdentityState::Active {
             return Ok(None);
         }

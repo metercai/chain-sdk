@@ -757,7 +757,7 @@ pub(crate) async fn verify<C: ChainSdk + ?Sized>(
             participant.clone()
         } else {
             let participant = sdk
-                .get_participant_by_did(&credential.issuer)
+                .get_participant_by_did_for_verification(&credential.issuer)
                 .await?
                 .ok_or_else(|| ChainSdkError::ParticipantDidNotFound(credential.issuer.clone()))?;
             participant_cache.insert(credential.issuer.clone(), participant.clone());

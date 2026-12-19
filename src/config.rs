@@ -248,7 +248,7 @@ pub struct ChainSdkConfig {
     pub cache_ttl_secs: u64,
     /// 续期提醒窗口（秒）。
     pub valid_until_refresh_window_secs: u64,
-    /// G8 attestation 信任根（signer did:key）；verified anchor reads 在未配置时 fail closed。
+    /// G8 attestation 信任根（signer did:key）；验证用 anchor/participant/service 读取在未配置时 fail closed。
     pub attestation_trust_root: Option<String>,
     /// 已解析的密钥库密码（不序列化、不打印）。
     #[serde(skip)]

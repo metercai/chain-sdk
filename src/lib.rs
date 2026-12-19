@@ -54,7 +54,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-pub use attestation::verify_attested_anchor;
+pub use attestation::{
+    ATTESTATION_MAX_CLOCK_SKEW_SECS, verify_attested_anchor, verify_attested_participant,
+    verify_attested_service,
+};
 pub use canonical::canonical_json;
 pub use centralized::CentralizedChainSdk;
 pub use config::{
@@ -88,9 +91,9 @@ pub use service_identity::{
 };
 pub use types::{
     AnchorCreateOptions, AnchorProof, AnchorRecord, AnchorSubject, AnchorSummary, AnchorType,
-    AssertionPurpose, AttestedAnchor, BusinessType, ChainRole, DidDocument, DidRecord,
-    Ed25519PublicKey, Ed25519Signature, HealthStatus, ParticipantRecord, Sr25519Signature,
-    VerificationMethod,
+    AssertionPurpose, AttestedAnchor, AttestedParticipant, AttestedService, BusinessType,
+    ChainRole, DidDocument, DidRecord, Ed25519PublicKey, Ed25519Signature, HealthStatus,
+    ParticipantRecord, Sr25519Signature, VerificationMethod,
 };
 
 /// 三个后端共享的构造状态。
@@ -319,14 +322,51 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
 
     // ===== 参与方读（两角色均可） =====
 
-    /// 按链上 `participant_id` 查询参与方记录。
+    /// Discovery/admin read by `participant_id`; not for authorization decisions.
+    ///
+    /// Security decisions must use [`ChainSdk::get_participant_for_verification`]
+    /// or [`ChainSdk::get_participant_by_did_for_verification`].
     async fn get_participant(
         &self,
         participant_id: u32,
     ) -> Result<ParticipantRecord, ChainSdkError>;
 
-    /// 按 `controller_did` 查询参与方记录；未注册时返回 `None`。
+    /// Discovery/admin read by `controller_did`; not for authorization decisions.
     async fn get_participant_by_did(
+        &self,
+        did: &str,
+    ) -> Result<Option<ParticipantRecord>, ChainSdkError>;
+
+    /// Attested participant read by id (Centralized). Mock returns Unsupported.
+    async fn get_participant_attested(
+        &self,
+        participant_id: u32,
+        nonce: &str,
+    ) -> Result<AttestedParticipant, ChainSdkError>;
+
+    /// Attested participant read by DID (Centralized). Mock returns Unsupported.
+    async fn get_participant_by_did_attested(
+        &self,
+        did: &str,
+        nonce: &str,
+    ) -> Result<Option<AttestedParticipant>, ChainSdkError>;
+
+    /// Authenticated participant read by id used for authorization decisions.
+    ///
+    /// Centralized uses a fresh nonce and verifies the chain-owner attestation
+    /// against `attestation_trust_root`; missing root or invalid proof fails
+    /// closed. Mock uses its trusted in-process state.
+    async fn get_participant_for_verification(
+        &self,
+        participant_id: u32,
+    ) -> Result<ParticipantRecord, ChainSdkError>;
+
+    /// Authenticated participant read by DID used by issuer/authorization checks.
+    ///
+    /// Centralized uses a fresh nonce and verifies the chain-owner attestation
+    /// against `attestation_trust_root`; missing root or invalid proof fails
+    /// closed. Mock uses its trusted in-process state.
+    async fn get_participant_by_did_for_verification(
         &self,
         did: &str,
     ) -> Result<Option<ParticipantRecord>, ChainSdkError>;

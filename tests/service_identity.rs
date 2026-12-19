@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chain_sdk::{
-    ChainSdkError, LocalServiceIdentity, SelfIdentityBinding, ServiceBindingVerification,
-    ServiceDidBinding, ServiceDidRole, ServiceDidState, ServiceIdentity, ServiceIdentityManager,
-    ServiceIdentityRegistry, ServiceIdentityState, ServiceKind,
+    AttestedService, ChainSdkError, LocalServiceIdentity, SelfIdentityBinding,
+    ServiceBindingVerification, ServiceDidBinding, ServiceDidRole, ServiceDidState,
+    ServiceIdentity, ServiceIdentityManager, ServiceIdentityRegistry, ServiceIdentityState,
+    ServiceKind,
 };
 use did_sdk::keyvault_core::crypto::account_id_to_ss58;
 use did_sdk::keyvault_core::{KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore};
@@ -30,6 +31,23 @@ impl ServiceIdentityRegistry for TestRegistry {
                 service_id.to_string(),
             ))
         }
+    }
+
+    async fn service_identity_attested(
+        &self,
+        _service_id: &str,
+        _nonce: &str,
+    ) -> Result<AttestedService, ChainSdkError> {
+        Err(ChainSdkError::Unsupported(
+            "test registry does not provide attestations".into(),
+        ))
+    }
+
+    async fn service_identity_for_verification(
+        &self,
+        service_id: &str,
+    ) -> Result<ServiceIdentity, ChainSdkError> {
+        self.service_identity(service_id).await
     }
 
     async fn verify_delegation(

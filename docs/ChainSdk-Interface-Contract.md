@@ -2,7 +2,7 @@
 
 | Item | Value |
 |---|---|
-| Package | `chain-sdk` `0.4.0-rc.9` |
+| Package | `chain-sdk` `0.4.0-rc.10` |
 | Base | single `did-sdk` `0.5.0-rc.2` |
 | Nature | server-side Rust library (`ChainSdk` contract over Mock/Centralized backends) |
 | Backends | `Mock`, `Centralized`; the `Chain` backend is not implemented |
@@ -130,6 +130,10 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
 
     async fn get_participant(&self, participant_id: u32) -> Result<ParticipantRecord, ChainSdkError>;
     async fn get_participant_by_did(&self, did: &str) -> Result<Option<ParticipantRecord>, ChainSdkError>;
+    async fn get_participant_attested(&self, participant_id: u32, nonce: &str) -> Result<AttestedParticipant, ChainSdkError>;
+    async fn get_participant_by_did_attested(&self, did: &str, nonce: &str) -> Result<Option<AttestedParticipant>, ChainSdkError>;
+    async fn get_participant_for_verification(&self, participant_id: u32) -> Result<ParticipantRecord, ChainSdkError>;
+    async fn get_participant_by_did_for_verification(&self, did: &str) -> Result<Option<ParticipantRecord>, ChainSdkError>;
     async fn list_participants(&self) -> Result<Vec<ParticipantRecord>, ChainSdkError>;
 
     async fn resolve_did(&self, did: &str) -> Result<Option<DidRecord>, ChainSdkError>;
@@ -186,7 +190,7 @@ Semantics:
 - `health_check` reports the active backend mode. Centralized health failures are returned as `HealthStatus { healthy: false, .. }` rather than as an error.
 - `get_anchor` may be backed by a per-anchor cache (Centralized) and is **not** the authenticated read for security decisions. `get_anchor_fresh` bypasses that cache. `get_anchor_for_verification` is the authenticated verification read; see §6.2–§6.3. `get_anchor_attested` returns the anchor together with a nonce-bound attestation; Mock does not support it.
 - `list_anchors_by_subject` requires a non-empty subject and returns the public `AnchorSummary` projection. Both implementations apply a client-side filter for non-revoked, unexpired entries, the requested anchor type, and case-insensitive subject equality. The unscoped `list_anchors` method is deprecated: the chain-owner service requires a subject and rejects unscoped listing, so chain-owner callers must use `list_anchors_by_subject`. No unscoped enumeration is added to the service.
-- `get_participant_by_did` returns `Ok(None)` for an unknown DID; `resolve_did` returns the backend's on-chain DID record and is not delegated to did-sdk. `resolve_did_key` is an offline `did:key` decode. `resolve_did_web` is the chain-sdk service extension described in §5.4.
+- `get_participant` and `get_participant_by_did` are discovery/admin reads; they are **not** attested and must not be used for an authorization decision. `get_participant_attested` / `get_participant_by_did_attested` return chain-owner participant attestations and fail closed without `attestation_trust_root`; `get_participant_for_verification` / `get_participant_by_did_for_verification` use a fresh nonce and verify the attestation before returning a parsed record. `get_participant_by_did` returns `Ok(None)` for an unknown DID; `resolve_did` returns the backend's on-chain DID record and is not delegated to did-sdk. `resolve_did_key` is an offline `did:key` decode. `resolve_did_web` is the chain-sdk service extension described in §5.4.
 - `AssertionPurpose` is advisory and is not part of the signed bytes (did-sdk's VC signing input already carries domain separation). Callers must add their own domain separation inside `payload`.
 - The `chain_sdk::config::Capabilities` value is available both from `capabilities()` and from the configuration types in §8.
 
@@ -221,6 +225,8 @@ pub trait SelectiveDisclosure: Send + Sync {
 | `AnchorSubject` | `Email(String)` or `Domain(String)`; JSON `{"kind":"Email","value":"..."}` or `{"kind":"Domain","value":"..."}` |
 | `AnchorProof` | `version: u8`, `nonce: String`, `attested_at: u64`, `signer: String`, `signature: String` |
 | `AttestedAnchor` | `anchor_json: String`, `proof: AnchorProof` |
+| `AttestedParticipant` | `participant_json: String`, `proof: AnchorProof` (participant domain) |
+| `AttestedService` | `service_json: String`, `proof: AnchorProof` (service domain) |
 | `SdIssueRequest` | `credential_type`, `subject_did`, `mandatory_claims`, `disclosable_claims`, `anchor_type: AnchorType` (must be `IssuedVc`), `valid_until`, `anchor_options: AnchorCreateOptions`, `idempotency_key: Option<String>`, `expiration_date: Option<String>`, `credential_status: Option<serde_json::Value>` |
 | `SdIssuedCredential` | `credential: did_sdk::VerifiableCredential`, `disclosures: Vec<SdDisclosure>`, `anchor_id: String`, `payload_hash: String` |
 | `SdExpected` | `challenge: String`, `domain: String` |
@@ -367,7 +373,7 @@ The Centralized backend speaks to the configured chain service. This contract de
 - **Error mapping.** The service's structured error body is `{ code, message, request_id?, details }`, read with a 16 KiB limit. `request_id` is optional and not required from the service. Known not-found, anchor-lifecycle, participant, authorization, conflict/validation, and internal/unavailable conditions map to the corresponding `ChainSdkError`; an absent, oversized, malformed, or unknown body falls back to status mapping: 401/403 → `Unauthorized`, 409 → `InvalidArgument`, 5xx → `ChainUnavailable`, otherwise `NetworkError`. Read response bodies are limited to 16 MiB. Revoke/renew conflicts that identify an already revoked/permanent anchor map to `AnchorRevoked`/`AnchorPermanent`.
 - **Idempotency and retry.** `create_anchor_with_options` (and therefore `create_anchor`) performs at most **3 total attempts** on `NetworkError` or `ChainUnavailable`, and only when an anchor idempotency key is present. No other write is retried, and 4xx/validation/authorization failures are not retried. `AnchorCreateOptions.idempotency_key` is an opaque string at this layer: it is included as a signed field in the create body, is not generated or validated by chain-sdk for direct creates, and is required for retry to be enabled. Retrying is safe only if **the configured chain service implements idempotent create** for the supplied key; against a service that ignores the key, an ambiguous retry can create a duplicate anchor. Mock ignores the key and never retries.
 - **Events.** A WebSocket connection is opened lazily on the first `subscribe_event`; each text frame is parsed as one `EventData` JSON value, malformed frames are ignored, and the reader reconnects after one second. `Unsubscribe` removes only the callback; the connection remains for the process lifetime. The connection subscribes to all events exposed by the service's event stream.
-- **Service identity registry.** `CentralizedChainSdk` implements `ServiceIdentityRegistry` over the configured chain service (§6.1). Service-identity and participant reads are not attested (§6.3).
+- **Service identity registry.** `CentralizedChainSdk` implements `ServiceIdentityRegistry` over the configured chain service (§6.1). `service_identity` is discovery-only; `service_identity_for_verification` and `verify_delegation` use the attested service read (§6.3).
 
 ### 5.3 `Chain` (not implemented)
 
@@ -407,7 +413,7 @@ Service-identity APIs:
 | `ServiceIdentityManager::{service_identity, active_service_dids, issuer_did}` | Read registry state; active filters require service state `Active`, binding state `Active`, role match, and current validity |
 | `ServiceIdentityManager::{verify_service_binding, local_bindings, local_verify_binding}` | Parse/verify a binding credential and its registry state; read/verify local bindings through did-sdk |
 | `ServiceIdentityManager::{generate_local_service_did, generate_local_issuer_did, adopt_existing_keys}` | Generate local DIDs through did-sdk or adopt existing vault keys; no registry write |
-| `ServiceIdentityRegistry` | `service_identity(service_id)` and `verify_delegation(credential)` used by the manager |
+| `ServiceIdentityRegistry` | discovery `service_identity(service_id)`, attested `service_identity_attested(service_id, nonce)`, authenticated `service_identity_for_verification(service_id)`, and `verify_delegation(credential)` used by the manager |
 | `IssuerInstanceRole`, `IssuerInstance`, `IssuerSigner` | Integration types for an issuer instance; chain-sdk declares them but implements no leader election, fencing, forwarding, or issuer-signing transport |
 | `ServiceBindingState`, `ServiceInstanceBinding`, `ClientServiceBinding` | Declared binding types that are not used by the current runtime |
 
@@ -458,11 +464,20 @@ Centered on this:
 
 - `get_anchor_attested` requires a configured trust root and a non-empty, at most 256-character nonce. It requests and verifies the attestation; Mock returns `Unsupported`.
 - `get_anchor_for_verification` uses the attested path with a fresh nonce on Centralized and the trusted in-process record on Mock.
-- `get_anchor` (including cached reads), `get_anchor_fresh`, the list methods, participant reads, and service-registry reads do **not** carry anchor attestations.
+- `get_anchor` (including cached reads), `get_anchor_fresh`, the list methods, and discovery participant/service reads do **not** carry attestations.
+
+**CS-2 participant and service attestations.** Chain-owner signs participant and service records with the same G8 attestation signer but distinct domains:
+
+- `ParticipantAttestation-v1\n{nonce}\n{attested_at}\n{participant_json}`
+- `ServiceAttestation-v1\n{nonce}\n{attested_at}\n{service_json}`
+
+`verify_attested_participant` and `verify_attested_service` verify `proof.version == 1`, the expected nonce, the pinned signer (`attestation_trust_root`), `proof.attested_at` within ±300 seconds, the Ed25519 signature over the exact returned JSON string, the parsed record, and the requested participant id/controller DID or service id. They return `AttestationInvalid` on any mismatch. Raw attested reads require a configured trust root; the `*_for_verification` methods generate a fresh nonce on every call and fail closed when the trust root is absent or the proof cannot be verified. Mock returns `Unsupported` for raw participant attestations and uses its trusted in-process record for the verification methods.
+
+**No fallback to unsigned reads on security paths.** SD verification uses `get_participant_by_did_for_verification`; the service-identity registry manager and `verify_delegation` use `service_identity_for_verification`. `get_participant`, `get_participant_by_did`, `list_participants`, and `ServiceIdentityRegistry::service_identity` remain discovery/admin reads and must not be used for issuer authorization, service authorization, VC acceptance, or any other authorization decision.
 
 ### 6.3 Trust boundaries for reads
 
-**Centralized anchor verification is attested; participant and service-registry reads are not.** Chain verification performs anchor reads through `get_anchor_for_verification`, which for Centralized verifies a nonce-bound attestation against `attestation_trust_root`. By contrast, `get_participant`, `get_participant_by_did`, `list_participants`, and `ServiceIdentityRegistry` reads rely on the configured chain service and endpoint TLS; they are not attested in this version. A party able to alter those reads through a compromised or misconfigured service can still alter issuer authorization. Those reads therefore remain a service-side security boundary: use a pinned/authenticated transport and a trustworthy service. In particular, SD verification's issuer-participant check uses `get_participant_by_did`, so that check depends on this boundary.
+For Centralized, anchor reads used for verification, participant verification reads and service-identity verification reads are nonce-bound and attestation-checked against `attestation_trust_root`. Unsigned discovery reads remain available for listing/admin UI but are not authorization inputs. Missing trust roots, missing signers, missing records, stale/forged proofs, and malformed responses fail closed. An operator/administrator that uses the unsigned discovery API still relies on the configured endpoint/service; security-critical consumers must use the `*_for_verification` methods.
 
 This chain-sdk verification is for the service-side SDK and does not replace independent
 client-side verification. A trusted client host that treats a service path as an external
@@ -507,11 +522,11 @@ Failure handling: if issuance fails after an anchor was created (for example, th
 1. An expected `challenge` or `domain` mismatch returns `Unauthorized`. The presentation must have disclosures (else `DisclosureMissing`), a holder proof, at least one credential, and at most 8 credentials (else `InvalidArgument`).
 2. did-sdk verification of the holder proof, challenge, VC proofs, disclosure digests, and `_sd_alg` runs through the assembled did-sdk base. A did-sdk verification result with `verified = false` becomes `VerificationFailed(reason)` (using `did_sdk::VerificationReason`; `CredentialInvalid` if the reason is absent); did-sdk disclosure errors retain their SD variants.
 3. Each credential's `credentialSubject.id` must equal the presentation holder; otherwise the result is `Unauthorized`.
-4. For each credential, the top-level `anchor_id` must exist (else `DisclosureMissing`) and is read with `get_anchor_for_verification` (authenticated/anchor-attested as described in §6.2–§6.3). The shared did-sdk checks then run: reject revoked (`AnchorRevoked`) and expired (`AnchorExpired`, where `valid_until != 0` and now is at or past it), require anchor type `IssuedVc` and `anchor.issuer_did == credential.issuer` (else `InvalidArgument`), and compare the recomputed anchor payload hash with `anchor.payload_hash` (`AnchorPayloadMismatch`). The issuer participant is looked up by DID, must exist (`ParticipantDidNotFound`), be active (`ParticipantInactive`), and have `controller_did == credential.issuer` (`InvalidArgument` if not); its chain role must be `Issuer` or `ChainOwner` (else `Unauthorized`).
+4. For each credential, the top-level `anchor_id` must exist (else `DisclosureMissing`) and is read with `get_anchor_for_verification` (authenticated/anchor-attested as described in §6.2–§6.3). The shared did-sdk checks then run: reject revoked (`AnchorRevoked`) and expired (`AnchorExpired`, where `valid_until != 0` and now is at or past it), require anchor type `IssuedVc` and `anchor.issuer_did == credential.issuer` (else `InvalidArgument`), and compare the recomputed anchor payload hash with `anchor.payload_hash` (`AnchorPayloadMismatch`). The issuer participant is looked up with `get_participant_by_did_for_verification`, must exist (`ParticipantDidNotFound`), be active (`ParticipantInactive`), and have `controller_did == credential.issuer` (`InvalidArgument` if not); its chain role must be `Issuer` or `ChainOwner` (else `Unauthorized`).
 5. If `credentialStatus` is present, every `anchorId` is resolved through the authenticated read path. The limits are 8 status entries per credential and 32 status anchors across the presentation. In this verification path, a `Revoked` status, unknown status, missing/unresolvable status anchor, or more than 8 entries on a credential causes `InvalidArgument`; transport failures propagate. The fact anchor's payload hash is not compared with the VC hash. A presentation credential without top-level `anchor_id` is not accepted by this SD profile; it can be checked separately with did-sdk's VC verification and `check_credential_status`.
 6. Success returns a report with per-credential `credential_anchor_ids` and `credential_disclosures`, the first credential's `anchor_id`, an aggregate `disclosed` map, and `undisclosed_count`. The method returns `verified = true` only on full success; failures are errors, not a report with `verified = false`.
 
-The verification read path (`get_anchor_for_verification`) is the only anchor read used for these security decisions. Participant reads are not attested and are subject to the boundary in §6.3.
+The verification read path (`get_anchor_for_verification`) is the only anchor read used for these security decisions. Issuer participant checks use `get_participant_by_did_for_verification`; unsigned participant/service discovery reads are not used for this verification path (§6.3).
 
 ### 7.4 Credential status
 
@@ -626,9 +641,9 @@ Defaults include `mode = "mock"`, `role = "verifier"`, `participant_id = 0`, `ca
 - Private keys remain in `keyvault-core`; chain-sdk never exports them. Namespace checks occur in both chain-sdk and keyvault-core, and role gates precede backend and vault work.
 - Centralized writes bind the operation name and canonical body. `canonical_json` is public so the chain service can reproduce the bytes exactly, and floating-point values are rejected.
 - Centralized endpoints must be HTTPS (loopback HTTP excepted). Verification reads require a pinned `attestation_trust_root` and fail closed without it. The configured chain service must implement idempotent create before Centralized create retry can be used safely; otherwise a `NetworkError`/`ChainUnavailable` retry may create duplicate anchors.
-- Centralized anchor verification reads are nonce-bound and attestation-checked. Participant and service-registry reads are not attested and depend on the service-side trust boundary described in §6.3.
+- Centralized anchor, participant and service-identity verification reads are nonce-bound and attestation-checked. Discovery reads remain unsigned and must not be used for authorization decisions (§6.3).
 - The attestation signer is external and pinned as a `did:key`; rotating it requires an explicit trust-root update.
-- Mock is a test/diagnostic backend: it has no attestations, ignores idempotency keys, and exposes fault injection and shared state. It must not be treated as a production verification authority.
+- Mock is a test/diagnostic backend: raw attestations are `Unsupported`, while participant verification methods use trusted in-process state; it ignores idempotency keys and exposes fault injection and shared state. It must not be treated as a production verification authority.
 - VC/SD proof and disclosure verification rules are did-sdk's; chain-sdk does not weaken them. Verification reuses the did-sdk base for holder/VC/disclosure checks and the shared did-sdk anchor verification layer for anchor proof, lifecycle, type/issuer and payload-hash checks; chain-sdk adds issuer-participant and service/status policy checks.
 - The privacy limits in §7.5 are contractual and must not be overstated.
 

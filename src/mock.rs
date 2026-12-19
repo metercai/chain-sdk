@@ -486,6 +486,40 @@ impl ChainSdk for MockChainSdk {
             .and_then(|participant_id| state.participants.get(participant_id).cloned()))
     }
 
+    async fn get_participant_attested(
+        &self,
+        _participant_id: u32,
+        _nonce: &str,
+    ) -> Result<crate::AttestedParticipant, ChainSdkError> {
+        Err(ChainSdkError::Unsupported(
+            "Mock backend does not provide participant attestations".into(),
+        ))
+    }
+
+    async fn get_participant_by_did_attested(
+        &self,
+        _did: &str,
+        _nonce: &str,
+    ) -> Result<Option<crate::AttestedParticipant>, ChainSdkError> {
+        Err(ChainSdkError::Unsupported(
+            "Mock backend does not provide participant attestations".into(),
+        ))
+    }
+
+    async fn get_participant_for_verification(
+        &self,
+        participant_id: u32,
+    ) -> Result<ParticipantRecord, ChainSdkError> {
+        self.get_participant(participant_id).await
+    }
+
+    async fn get_participant_by_did_for_verification(
+        &self,
+        did: &str,
+    ) -> Result<Option<ParticipantRecord>, ChainSdkError> {
+        self.get_participant_by_did(did).await
+    }
+
     async fn list_participants(&self) -> Result<Vec<ParticipantRecord>, ChainSdkError> {
         self.check_failure("list_participants").await?;
         let state = self.state.read().await;

@@ -8,6 +8,31 @@ use serde::{Deserialize, Serialize};
 
 pub use did_sdk::anchor::{AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor};
 
+/// Signed participant-record evidence from chain-owner.
+///
+/// `participant_json` is the exact JSON string covered by `proof`; callers must
+/// verify it with [`crate::verify_attested_participant`] before using it for an
+/// authorization decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestedParticipant {
+    /// Exact serialized participant record.
+    pub participant_json: String,
+    /// Nonce-bound chain-owner proof over the participant JSON.
+    pub proof: AnchorProof,
+}
+
+/// Signed service-identity evidence from chain-owner.
+///
+/// `service_json` is the exact JSON string covered by `proof`; callers must
+/// verify it with [`crate::verify_attested_service`] before authorization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestedService {
+    /// Exact serialized service identity.
+    pub service_json: String,
+    /// Nonce-bound chain-owner proof over the service JSON.
+    pub proof: AnchorProof,
+}
+
 /// 参与方记录：`controller_did` ↔ `participant_id` ↔ `operator` 三段式硬绑定（S15）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParticipantRecord {

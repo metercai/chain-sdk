@@ -20,8 +20,9 @@ use crate::events::SubscriptionTable;
 use crate::role_gate::RoleGate;
 use crate::{
     AnchorCreateOptions, AnchorRecord, AnchorSummary, AnchorType, AssertionPurpose, AttestedAnchor,
-    ChainSdk, ChainSdkError, DidDocument, DidRecord, Ed25519PublicKey, Ed25519Signature, EventData,
-    HealthStatus, ParticipantRecord, SdkCore, SdkRole, Unsubscribe,
+    AttestedParticipant, AttestedService, ChainSdk, ChainSdkError, DidDocument, DidRecord,
+    Ed25519PublicKey, Ed25519Signature, EventData, HealthStatus, ParticipantRecord, SdkCore,
+    SdkRole, Unsubscribe,
 };
 
 const MAX_ANCHOR_CACHE_ENTRIES: usize = 1024;
@@ -94,6 +95,35 @@ impl CentralizedChainSdk {
             }
         }
         Ok(url)
+    }
+
+    fn attestation_trust_root(&self) -> Result<&str, ChainSdkError> {
+        self.core
+            .config
+            .attestation_trust_root
+            .as_deref()
+            .ok_or_else(|| {
+                ChainSdkError::ConfigError(
+                    "attestation_trust_root is required for attested reads".into(),
+                )
+            })
+    }
+
+    fn validate_attestation_nonce(nonce: &str) -> Result<(), ChainSdkError> {
+        if nonce.trim().is_empty() || nonce.len() > 256 {
+            return Err(ChainSdkError::InvalidArgument(
+                "attestation nonce must be 1..=256 characters".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn fresh_attestation_nonce() -> Result<String, ChainSdkError> {
+        let mut nonce_bytes = [0u8; 32];
+        getrandom::fill(&mut nonce_bytes).map_err(|error| {
+            ChainSdkError::ChainUnavailable(format!("verification nonce entropy: {error}"))
+        })?;
+        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce_bytes))
     }
 
     async fn send(&self, url: Url, op: &str) -> Result<reqwest::Response, ChainSdkError> {
@@ -529,11 +559,7 @@ impl ChainSdk for CentralizedChainSdk {
         &self,
         anchor_id: &str,
     ) -> Result<AnchorRecord, ChainSdkError> {
-        let mut nonce_bytes = [0u8; 32];
-        getrandom::fill(&mut nonce_bytes).map_err(|error| {
-            ChainSdkError::ChainUnavailable(format!("verification nonce entropy: {error}"))
-        })?;
-        let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce_bytes);
+        let nonce = Self::fresh_attestation_nonce()?;
         let attested = self.get_anchor_attested(anchor_id, &nonce).await?;
         serde_json::from_str(&attested.anchor_json)
             .map_err(|error| ChainSdkError::AttestationInvalid(format!("anchor_json: {error}")))
@@ -622,6 +648,80 @@ impl ChainSdk for CentralizedChainSdk {
             .await
     }
 
+    async fn get_participant_attested(
+        &self,
+        participant_id: u32,
+        nonce: &str,
+    ) -> Result<AttestedParticipant, ChainSdkError> {
+        let trust_root = self.attestation_trust_root()?;
+        Self::validate_attestation_nonce(nonce)?;
+        let mut url = self.url(&["participants", &participant_id.to_string(), "attested"])?;
+        url.query_pairs_mut().append_pair("nonce", nonce);
+        let attested = self
+            .fetch_optional::<AttestedParticipant>(url, "get_participant_attested")
+            .await?
+            .ok_or(ChainSdkError::ParticipantNotFound(participant_id))?;
+        crate::verify_attested_participant(
+            &attested,
+            Some(participant_id),
+            None,
+            nonce,
+            trust_root,
+        )?;
+        Ok(attested)
+    }
+
+    async fn get_participant_by_did_attested(
+        &self,
+        did: &str,
+        nonce: &str,
+    ) -> Result<Option<AttestedParticipant>, ChainSdkError> {
+        let trust_root = self.attestation_trust_root()?;
+        Self::validate_attestation_nonce(nonce)?;
+        if did.trim().is_empty() {
+            return Err(ChainSdkError::InvalidArgument(
+                "participant DID must not be empty".into(),
+            ));
+        }
+        let mut url = self.url(&["participants", "by-did", did, "attested"])?;
+        url.query_pairs_mut().append_pair("nonce", nonce);
+        let attested = self
+            .fetch_optional::<AttestedParticipant>(url, "get_participant_by_did_attested")
+            .await?;
+        if let Some(attested) = &attested {
+            crate::verify_attested_participant(attested, None, Some(did), nonce, trust_root)?;
+        }
+        Ok(attested)
+    }
+
+    async fn get_participant_for_verification(
+        &self,
+        participant_id: u32,
+    ) -> Result<ParticipantRecord, ChainSdkError> {
+        let nonce = Self::fresh_attestation_nonce()?;
+        let attested = self
+            .get_participant_attested(participant_id, &nonce)
+            .await?;
+        serde_json::from_str(&attested.participant_json).map_err(|error| {
+            ChainSdkError::AttestationInvalid(format!("participant_json: {error}"))
+        })
+    }
+
+    async fn get_participant_by_did_for_verification(
+        &self,
+        did: &str,
+    ) -> Result<Option<ParticipantRecord>, ChainSdkError> {
+        let nonce = Self::fresh_attestation_nonce()?;
+        let Some(attested) = self.get_participant_by_did_attested(did, &nonce).await? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&attested.participant_json)
+            .map(Some)
+            .map_err(|error| {
+                ChainSdkError::AttestationInvalid(format!("participant_json: {error}"))
+            })
+    }
+
     async fn list_participants(&self) -> Result<Vec<ParticipantRecord>, ChainSdkError> {
         let url = self.url(&["participants"])?;
         self.fetch_required::<Vec<ParticipantRecord>>(url, "list_participants")
@@ -659,21 +759,8 @@ impl ChainSdk for CentralizedChainSdk {
         anchor_id: &str,
         nonce: &str,
     ) -> Result<AttestedAnchor, ChainSdkError> {
-        let trust_root = self
-            .core
-            .config
-            .attestation_trust_root
-            .as_deref()
-            .ok_or_else(|| {
-                ChainSdkError::ConfigError(
-                    "attestation_trust_root is required to verify get_anchor_attested".into(),
-                )
-            })?;
-        if nonce.trim().is_empty() || nonce.len() > 256 {
-            return Err(ChainSdkError::InvalidArgument(
-                "attestation nonce must be 1..=256 characters".into(),
-            ));
-        }
+        let trust_root = self.attestation_trust_root()?;
+        Self::validate_attestation_nonce(nonce)?;
         let mut url = self.url(&["anchors", anchor_id, "attested"])?;
         url.query_pairs_mut().append_pair("nonce", nonce);
         let attested = self
@@ -933,6 +1020,38 @@ impl crate::service_identity::ServiceIdentityRegistry for CentralizedChainSdk {
             .ok_or_else(|| ChainSdkError::ServiceIdentityNotFound(service_id.to_string()))
     }
 
+    async fn service_identity_attested(
+        &self,
+        service_id: &str,
+        nonce: &str,
+    ) -> Result<AttestedService, ChainSdkError> {
+        let trust_root = self.attestation_trust_root()?;
+        Self::validate_attestation_nonce(nonce)?;
+        if service_id.trim().is_empty() {
+            return Err(ChainSdkError::InvalidArgument(
+                "service_id must not be empty".into(),
+            ));
+        }
+        let mut url = self.url(&["services", service_id, "attested"])?;
+        url.query_pairs_mut().append_pair("nonce", nonce);
+        let attested = self
+            .fetch_optional::<AttestedService>(url, "service_identity_attested")
+            .await?
+            .ok_or_else(|| ChainSdkError::ServiceIdentityNotFound(service_id.to_string()))?;
+        crate::verify_attested_service(&attested, service_id, nonce, trust_root)?;
+        Ok(attested)
+    }
+
+    async fn service_identity_for_verification(
+        &self,
+        service_id: &str,
+    ) -> Result<crate::service_identity::ServiceIdentity, ChainSdkError> {
+        let nonce = Self::fresh_attestation_nonce()?;
+        let attested = self.service_identity_attested(service_id, &nonce).await?;
+        serde_json::from_str(&attested.service_json)
+            .map_err(|error| ChainSdkError::AttestationInvalid(format!("service_json: {error}")))
+    }
+
     async fn verify_delegation(
         &self,
         credential: &[u8],
@@ -957,7 +1076,9 @@ impl crate::service_identity::ServiceIdentityRegistry for CentralizedChainSdk {
                 reason: Some("credential is expired or not yet valid".into()),
             });
         }
-        let identity = self.service_identity(&binding.service_id).await?;
+        let identity = self
+            .service_identity_for_verification(&binding.service_id)
+            .await?;
         if identity.state != ServiceIdentityState::Active {
             return Ok(ServiceBindingVerification {
                 valid: false,

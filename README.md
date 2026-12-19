@@ -4,7 +4,7 @@
 **did-sdk 0.5 的服务侧超集**。在 did-sdk 的 DID 方法/VC 钱包/SD/校验之上，增加 `did:web`、
 参与方/发行方签名、服务侧 VC 签发编排、锚定读写、链上 DID 解析、断言签名与事件订阅。
 
-> **当前状态：chain-sdk `0.4.0-rc.9`（R1 pre-release；did-sdk `0.5.0-rc.2`，commit `707dede` 基础 SDK + 共享 anchor 验证层 + 写请求签名 v2 + did:web resolver 公共入口 + 强制 new-controller proof + root-only domain 治理边界）；无最终 tag。**
+> **当前状态：chain-sdk `0.4.0-rc.10`（R1 pre-release；did-sdk `0.5.0-rc.2`，commit `707dede` 基础 SDK + 共享 anchor 验证层 + 写请求签名 v2 + did:web resolver 公共入口 + 强制 new-controller proof + root-only domain 治理边界）；无最终 tag。**
 > Mock 和 Centralized 是已实现后端；Substrate `Chain` 后端不在本预发布中（保留配置字段）。
 > 直接升级：不保留旧 did-sdk/chain-sdk 兼容层；SD 使用 did-sdk SD v2（`sha-256-v2`）。
 >
@@ -314,10 +314,10 @@ SD v2 哈希公式、字段/类型边界与 `_sd_alg = "sha-256-v2"` 由 did-sdk
   不产生 anchor。签发请求未带 idempotency key 时生成 32-byte hex 键；Centralized 对
   `NetworkError`/`ChainUnavailable` 使用同一键最多重试到 3 次（仅存在 key 时）。
   重试安全性依赖 chain-owner CO-B 幂等端点，未部署前不得在可能产生重复 anchor 的环境启用重试。
-- Centralized 验证路径使用 G8 attested anchor（fresh random nonce）；未配置
-  `attestation_trust_root` 时 fail closed。仍需信任 chain-sdk 到 chain-owner 的
-  participant/service-registry 读取通道；非 loopback 的 Centralized 端点必须是 HTTPS。
-  chain-owner 尚未提供 participant/service 的 G8 式 attestation，此边界列为 R2/R3 项。
+- Centralized 验证路径使用 G8 attested anchor、attested participant 与 attested
+  service（fresh random nonce）；未配置 `attestation_trust_root` 时 fail closed。
+  participant/service 的无 attestation 读取仅作为 discovery/admin 使用；非 loopback
+  的 Centralized 端点必须是 HTTPS。
 - SD 验证 profile 限制 8 个 credential、每个 credential 最多 8 个 credentialStatus
   entry（全 VP 合计最多 32 个 status anchor）；读取响应有 16 MiB body cap，anchor cache
   有 1024 条上限。
