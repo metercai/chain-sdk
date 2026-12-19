@@ -1,56 +1,56 @@
 //! G8 attestation verification for consuming SDKs.
 
-use did_sdk::keyvault_core::crypto::{decode_did_key_pubkey, ed25519};
-
 use crate::{AnchorRecord, AttestedAnchor, ChainSdkError};
+use did_sdk::anchor::AnchorVerificationError;
 
 /// Verify a chain-owner attestation against a pinned signer and the caller's request context.
 ///
-/// Checks version, nonce binding, signer pin, anchor id, exact `anchor_json`, and the
-/// `AnchorAttestation-v1` Ed25519 signature. Returns the parsed anchor record.
+/// This is a thin adapter over the shared did-sdk verification implementation. Checks version,
+/// nonce binding, signer pin, anchor id, exact `anchor_json`, and the `AnchorAttestation-v1`
+/// Ed25519 signature. Returns the parsed anchor record.
 pub fn verify_attested_anchor(
     attested: &AttestedAnchor,
     expected_anchor_id: &str,
     expected_nonce: &str,
     trust_root: &str,
 ) -> Result<AnchorRecord, ChainSdkError> {
-    if attested.proof.version != 1 {
-        return Err(ChainSdkError::AttestationInvalid(format!(
-            "unsupported proof version {}",
-            attested.proof.version
-        )));
+    did_sdk::anchor::verify_attested_anchor(
+        attested,
+        expected_anchor_id,
+        expected_nonce,
+        trust_root,
+    )
+    .map_err(|error| ChainSdkError::AttestationInvalid(error.to_string()))
+}
+
+pub(crate) fn map_anchor_verification_error(error: AnchorVerificationError) -> ChainSdkError {
+    use AnchorVerificationError as E;
+    match error {
+        E::AnchorRevoked(anchor_id) => ChainSdkError::AnchorRevoked(anchor_id),
+        E::AnchorExpired(anchor_id) => ChainSdkError::AnchorExpired(anchor_id),
+        E::PayloadHashMismatch { expected, actual } => ChainSdkError::AnchorPayloadMismatch(
+            format!("expected {expected}, recomputed {actual}"),
+        ),
+        E::AnchorTypeMismatch { actual } => ChainSdkError::InvalidArgument(format!(
+            "credential anchor has non-IssuedVc type {actual:?}"
+        )),
+        E::IssuerMismatch { expected, actual } => ChainSdkError::InvalidArgument(format!(
+            "credential anchor issuer {actual} does not match VC issuer {expected}"
+        )),
+        E::AnchorIdMismatch { expected, actual } => ChainSdkError::InvalidArgument(format!(
+            "credential anchor id {actual} does not match expected {expected}"
+        )),
+        E::CredentialAnchorMissing => {
+            ChainSdkError::DisclosureMissing("VC has no anchor_id".into())
+        }
+        E::InvalidCredential(message) => ChainSdkError::InvalidArgument(message),
+        E::UnsupportedVersion(_)
+        | E::NonceMismatch
+        | E::SignerMismatch { .. }
+        | E::UntrustedSigner { .. }
+        | E::InvalidProof(_)
+        | E::InvalidAnchorJson(_)
+        | E::InvalidTrustAnchor(_)
+        | E::NoTrustedSigner(_) => ChainSdkError::AttestationInvalid(error.to_string()),
     }
-    if attested.proof.nonce != expected_nonce {
-        return Err(ChainSdkError::AttestationInvalid(
-            "nonce does not match the request".into(),
-        ));
-    }
-    if attested.proof.signer != trust_root {
-        return Err(ChainSdkError::AttestationInvalid(format!(
-            "signer {} does not match pinned trust root {trust_root}",
-            attested.proof.signer
-        )));
-    }
-    let record: AnchorRecord = serde_json::from_str(&attested.anchor_json)
-        .map_err(|error| ChainSdkError::AttestationInvalid(format!("anchor_json: {error}")))?;
-    if record.anchor_id != expected_anchor_id {
-        return Err(ChainSdkError::AttestationInvalid(format!(
-            "anchor id {} does not match request {expected_anchor_id}",
-            record.anchor_id
-        )));
-    }
-    let public = decode_did_key_pubkey(trust_root)
-        .map_err(|error| ChainSdkError::AttestationInvalid(format!("trust root: {error}")))?;
-    let signature = hex::decode(&attested.proof.signature)
-        .map_err(|error| ChainSdkError::AttestationInvalid(format!("signature hex: {error}")))?;
-    let input = format!(
-        "AnchorAttestation-v1\n{}\n{}\n{}",
-        attested.proof.nonce, attested.proof.attested_at, attested.anchor_json
-    );
-    if !ed25519::verify(&public, input.as_bytes(), &signature) {
-        return Err(ChainSdkError::AttestationInvalid(
-            "attestation signature verification failed".into(),
-        ));
-    }
-    Ok(record)
 }

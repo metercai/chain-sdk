@@ -4,7 +4,7 @@
 **did-sdk 0.5 的服务侧超集**。在 did-sdk 的 DID 方法/VC 钱包/SD/校验之上，增加 `did:web`、
 参与方/发行方签名、服务侧 VC 签发编排、锚定读写、链上 DID 解析、断言签名与事件订阅。
 
-> **当前状态：chain-sdk `0.4.0-rc.3`（R1 pre-release；did-sdk `0.5.0-rc.1`，commit `09bcb8f` 基础 SDK + 服务侧超集）；无最终 tag。**
+> **当前状态：chain-sdk `0.4.0-rc.4`（R1 pre-release；did-sdk `0.5.0-rc.2`，commit `707dede` 基础 SDK + 共享 anchor 验证层）；无最终 tag。**
 > Mock 和 Centralized 是已实现后端；Substrate `Chain` 后端不在本预发布中（保留配置字段）。
 > 直接升级：不保留旧 did-sdk/chain-sdk 兼容层；SD 使用 did-sdk SD v2（`sha-256-v2`）。
 >
@@ -32,17 +32,19 @@
 chain-owner-sdk（治理：注册参与方 / 注册锚定类型 / 委托锚定提交）
         │ 依赖
         ▼
-chain-sdk（本仓库：did-sdk 服务侧超集；锚定读、锚定写、参与方查询、DID 解析、断言签名）
+chain-sdk（本仓库：did-sdk 服务侧超集；锚定读、锚定写、参与方查询、DID 解析、断言签名；anchor 验证委托 did-sdk）
         │ 依赖
-        └── did-sdk（DID 方法 + VC 钱包；无链上查询、无 subxt）
+        └── did-sdk（DID 方法 + VC 钱包 + anchor 证据验证；无链上查询、无 subxt）
               └── keyvault-core（KeyVault trait / FileKeystore / MemoryKeystore）
 ```
 
-- **锚定查询在本 crate**：`get_anchor` / `list_anchors` 是验证方核对锚定状态的入口；
-  `did-sdk` 不提供链上查询（R1 修订）。
-- **VC 钱包/SD 不重复实现**：VC 钱包/credential store、VC/VP 校验、SD v2 body/哈希和 issuer
-  proof 由 did-sdk 基础 SDK 提供；chain-sdk 只做 issuer signer/anchor/credentialStatus 编排与
-  链侧校验。宿主通过 `chain_sdk::did_sdk` 使用 did-sdk 的 VC 钱包接口。
+- **锚定获取/查询在本 crate，验证在 did-sdk**：`get_anchor` / `list_anchors` 是验证方核对
+  锚定状态的入口；`did-sdk` 不提供链上查询，但提供宿主传入 anchor 证据的 G8/记录/VC 绑定
+  验证与多 root、按 source 绑定的 trust store。chain-sdk 只做薄适配和错误映射。
+- **VC 钱包/SD/anchor 验证不重复实现**：VC 钱包/credential store、VC/VP 校验、SD v2 body/
+  哈希、issuer proof 和 anchor 证据验证由 did-sdk 基础 SDK 提供；chain-sdk 只做 issuer
+  signer/anchor/credentialStatus 编排、读路径和链侧策略。宿主通过 `chain_sdk::did_sdk`
+  使用 did-sdk 的 VC 钱包与 anchor 验证接口。
 - **治理接口不在本 crate**：`register_participant` / `deactivate_participant` /
   `update_operator` / `register_anchor_type` / `submit_delegated_anchor` 属于
   `chain-owner-sdk`（S18）。CI 用 `grep` 断言。

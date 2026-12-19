@@ -1,6 +1,6 @@
 [package]
 name = "chain-sdk"
-version = "0.4.0-rc.3"
+version = "0.4.0-rc.4"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -17,7 +17,7 @@ members = ["."]
 default-members = ["."]
 
 [workspace.package]
-version = "0.4.0-rc.3"
+version = "0.4.0-rc.4"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -26,8 +26,8 @@ repository = "https://github.com/metercai/chain-sdk"
 [workspace.dependencies]
 # did-sdk is the base SDK; its internal keyvault-core module is consumed through
 # did_sdk::keyvault_core, never as a separate dependency.
-# 0.5.0-rc.1 pre-release (pre-anchor confirmation / AnchorIntent); no final 0.5.0 tag yet.
-did-sdk = { git = "https://github.com/metercai/did-sdk", rev = "09bcb8f4264a00fc234b4a9f90c915726cc1235f" }
+# 0.5.0-rc.2 pre-release (shared anchor verification/trust store); no final 0.5.0 tag yet.
+did-sdk = { git = "https://github.com/metercai/did-sdk", rev = "707dede7b2d982512e41e609a94fd3058e2f9240" }
 
 async-trait = "0.1.91"
 async-lock = "3"

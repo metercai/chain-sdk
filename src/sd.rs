@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use did_sdk::anchor::{AnchorVerificationError, verify_anchor_active, verify_vc_anchor_binding};
 use did_sdk::keyvault_core::signing_input::{issued_vc_v1, vp_sd_v1};
 use did_sdk::{
     AnchorIntent, CredentialAnchorProvider, CredentialIssuer, CredentialStatus,
@@ -748,24 +749,10 @@ pub(crate) async fn verify<C: ChainSdk + ?Sized>(
             anchor_cache.insert(id.clone(), anchor.clone());
             anchor
         };
-        if anchor.revoked {
-            return Err(ChainSdkError::AnchorRevoked(id));
-        }
-        if anchor.valid_until != 0 && unix_now() >= anchor.valid_until {
-            return Err(ChainSdkError::AnchorExpired(id));
-        }
-        if anchor.anchor_type != AnchorType::IssuedVc {
-            return Err(ChainSdkError::InvalidArgument(format!(
-                "credential anchor {id} has non-IssuedVc type {:?}",
-                anchor.anchor_type
-            )));
-        }
-        if anchor.issuer_did != credential.issuer {
-            return Err(ChainSdkError::InvalidArgument(format!(
-                "credential anchor issuer {} does not match VC issuer {}",
-                anchor.issuer_did, credential.issuer
-            )));
-        }
+        verify_anchor_active(&anchor, unix_now())
+            .map_err(crate::attestation::map_anchor_verification_error)?;
+        verify_vc_anchor_binding(credential, &anchor)
+            .map_err(crate::attestation::map_anchor_verification_error)?;
         let participant = if let Some(participant) = participant_cache.get(&credential.issuer) {
             participant.clone()
         } else {
@@ -811,13 +798,6 @@ pub(crate) async fn verify<C: ChainSdk + ?Sized>(
                 }
                 None => {}
             }
-        }
-        let recomputed = payload_hash(credential)?;
-        if recomputed != anchor.payload_hash {
-            return Err(ChainSdkError::AnchorPayloadMismatch(format!(
-                "expected {}, recomputed {recomputed}",
-                anchor.payload_hash
-            )));
         }
         let per_vc: BTreeMap<String, Value> = outcome
             .credential_disclosures
@@ -867,12 +847,18 @@ pub(crate) async fn check_credential_status<C: ChainSdk + ?Sized>(
     for anchor_id in anchor_ids {
         match sdk.get_anchor_for_verification(&anchor_id).await {
             Ok(anchor) => {
-                if anchor.revoked {
-                    return Ok(Some(CredentialStatus::Revoked));
-                }
-                if anchor.valid_until != 0 && unix_now() >= anchor.valid_until {
-                    all_valid = false;
-                    continue;
+                match verify_anchor_active(&anchor, unix_now()) {
+                    Ok(()) => {}
+                    Err(AnchorVerificationError::AnchorRevoked(_)) => {
+                        return Ok(Some(CredentialStatus::Revoked));
+                    }
+                    Err(AnchorVerificationError::AnchorExpired(_)) => {
+                        all_valid = false;
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(crate::attestation::map_anchor_verification_error(error));
+                    }
                 }
                 if anchor.issuer_did != vc.issuer {
                     all_valid = false;

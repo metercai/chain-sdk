@@ -2,8 +2,11 @@
 //!
 //! 字段命名与 `docs/ChainSdk-Interface-Contract.md` §3.3 完全一致；
 //! JSON 序列化使用 snake_case 字段名（与中心化模拟链服务契约一致）。
+//! Anchor read/verification types are re-exported from the shared did-sdk layer.
 
 use serde::{Deserialize, Serialize};
+
+pub use did_sdk::anchor::{AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor};
 
 /// 参与方记录：`controller_did` ↔ `participant_id` ↔ `operator` 三段式硬绑定（S15）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,33 +68,6 @@ pub enum BusinessType {
     Delegation,
 }
 
-/// Typed anchor subject (G9).
-///
-/// Wire shape: `{"kind":"Email","value":"..."}` or `{"kind":"Domain","value":"..."}`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value")]
-pub enum AnchorSubject {
-    /// Email subject for EmailBinding / KeyEncryption.
-    Email(String),
-    /// Domain subject for DomainControl.
-    Domain(String),
-}
-
-/// Chain-owner anchor read proof (G8 target shape).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AnchorProof {
-    /// Proof format version (currently 1).
-    pub version: u8,
-    /// Fresh base64url nonce supplied by the SDK.
-    pub nonce: String,
-    /// Unix seconds when the proof was produced.
-    pub attested_at: u64,
-    /// Attestation signer DID (did:key).
-    pub signer: String,
-    /// Lowercase hex Ed25519 signature.
-    pub signature: String,
-}
-
 /// Optional scoped-anchor create options.
 ///
 /// The legacy `create_anchor` path uses defaults; M3 clients use
@@ -111,51 +87,6 @@ pub struct AnchorCreateOptions {
     /// honor it (CO-B); absent keeps the legacy non-idempotent behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
-}
-
-/// Attested anchor response; `anchor_json` is the exact UTF-8 anchor JSON.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttestedAnchor {
-    /// Canonical anchor JSON bytes as text.
-    pub anchor_json: String,
-    /// Chain-owner proof over nonce/attested_at/anchor_json.
-    pub proof: AnchorProof,
-}
-
-/// 锚定记录。
-///
-/// - `issuer_did`：语义签发者 = **信任链根**（S16）；委托锚定时仍是被代理方；
-/// - `submitter_id`：实际提交者（治理审计）；
-/// - `delegated_by_did`：委托锚定的代理方（透明审计），自身提交时为 `None`。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AnchorRecord {
-    /// 锚定 id。
-    pub anchor_id: String,
-    /// 锚定类型。
-    pub anchor_type: AnchorType,
-    /// 提交者 `participant_id`。
-    pub submitter_id: u32,
-    /// 语义签发者 DID（信任根）。
-    pub issuer_did: String,
-    /// 委托锚定的代理方 DID。
-    pub delegated_by_did: Option<String>,
-    /// 被锚定载荷的哈希（含算法前缀，如 `blake2b:...`）。
-    pub payload_hash: String,
-    /// 是否已撤销。
-    pub revoked: bool,
-    /// 创建时间（Unix 秒）。
-    pub created_at: u64,
-    /// 有效期（Unix 秒）；`0` 表示永久。
-    pub valid_until: u64,
-    /// Optional typed subject (G9); required by the M3 scoped create path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subject: Option<AnchorSubject>,
-    /// Optional public payload (for example KeyEncryption `enc_pub_b64`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub public_payload: Option<serde_json::Value>,
-    /// Stable ServiceID for this anchor (M3 Self Identity supplement).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_id: Option<String>,
 }
 
 /// Public, subject-scoped anchor projection returned by chain-owner's list API.
@@ -216,60 +147,6 @@ pub struct VerificationMethod {
     pub controller: String,
     /// Ed25519 公钥原始字节。
     pub public_key_bytes: Vec<u8>,
-}
-
-/// 锚定类型。
-///
-/// JSON 表示采用相邻标记：`{"kind":"EmailBinding"}` 或
-/// `{"kind":"Custom","name":"..."}`。
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "name")]
-pub enum AnchorType {
-    /// 邮箱绑定。
-    EmailBinding,
-    /// 域名控制。
-    DomainControl,
-    /// DID 文档。
-    DidDocument,
-    /// 授权书。
-    Warrant,
-    /// 委托。
-    Delegation,
-    /// 组织成员。
-    OrgMembership,
-    /// 已签发 VC。
-    IssuedVc,
-    /// 网关访问。
-    GatewayAccess,
-    /// 密钥加密公钥锚（M3）。
-    KeyEncryption,
-    /// 自定义类型（需链主 `register_anchor_type`）。
-    Custom(String),
-}
-
-impl AnchorType {
-    /// 是否为自定义类型。
-    pub fn is_custom(&self) -> bool {
-        matches!(self, Self::Custom(_))
-    }
-
-    /// 稳定的字符串表示（用于 HTTP 查询参数与日志）。
-    ///
-    /// 已知变体返回变体名；`Custom(name)` 返回内部名称。
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::EmailBinding => "EmailBinding",
-            Self::DomainControl => "DomainControl",
-            Self::DidDocument => "DidDocument",
-            Self::Warrant => "Warrant",
-            Self::Delegation => "Delegation",
-            Self::OrgMembership => "OrgMembership",
-            Self::IssuedVc => "IssuedVc",
-            Self::GatewayAccess => "GatewayAccess",
-            Self::KeyEncryption => "KeyEncryption",
-            Self::Custom(name) => name,
-        }
-    }
 }
 
 /// 参加方断言签名的用途（提示性标签）。

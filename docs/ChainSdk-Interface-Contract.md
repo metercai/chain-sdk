@@ -2,21 +2,21 @@
 
 | Item | Value |
 |---|---|
-| Package | `chain-sdk` `0.4.0-rc.3` |
-| Base | single `did-sdk` `0.5.0-rc.1` |
+| Package | `chain-sdk` `0.4.0-rc.4` |
+| Base | single `did-sdk` `0.5.0-rc.2` |
 | Nature | server-side Rust library (`ChainSdk` contract over Mock/Centralized backends) |
 | Backends | `Mock`, `Centralized`; the `Chain` backend is not implemented |
 | Normative | This document is the normative source for the chain-sdk public interface, role/capability gates, key namespaces, backend boundary behavior, attestation policy and service-issuance/verification integration. did-sdk-owned types, hashing, proof formats and key storage are defined by the did-sdk contract. |
 
 ## Related contract
 
-[DidSdk Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) is the normative contract for the `did-sdk` base that this library builds on: DID methods, VC wallet/storage, `VerifiableCredential`/`VerifiablePresentation`/`Disclosure`, `VerificationReason`, VC/SD hashing and signing inputs, `KeyVault`/`keyvault-core`, `self-identity` (`SelfIdentityManager`), and the did-sdk `SelfIdentityBindingProvider`.
+[DidSdk Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) is the normative contract for the `did-sdk` base that this library builds on: DID methods, VC wallet/storage, `VerifiableCredential`/`VerifiablePresentation`/`Disclosure`, `VerificationReason`, VC/SD hashing and signing inputs, `KeyVault`/`keyvault-core`, `self-identity` (`SelfIdentityManager`), the did-sdk `SelfIdentityBindingProvider`, and the shared anchor evidence verification layer (`AnchorRecord`/`AttestedAnchor`/`TrustAnchorStore` and the G8 proof, lifecycle and VC-binding checks).
 
 ---
 
 ## 1. Position and boundaries
 
-`chain-sdk` is a server-side Rust library built on the **single** `did-sdk` base. It re-exports `did_sdk` and `did_sdk::keyvault_core` and adds the service-side chain capability: the `ChainSdk` trait, anchor/participant/DID-record access, anchor writes, participant assertion signing, event subscription, `did:web` resolution, service-identity runtime helpers, and coordination of did-sdk VC issuance/verification with chain records.
+`chain-sdk` is a server-side Rust library built on the **single** `did-sdk` base. It re-exports `did_sdk` and `did_sdk::keyvault_core` and adds the service-side chain capability: the `ChainSdk` trait, anchor/participant/DID-record access, anchor writes, participant assertion signing, event subscription, `did:web` resolution, service-identity runtime helpers, and coordination of did-sdk VC issuance/verification with chain records. Anchor evidence types and G8 proof, lifecycle and VC-binding verification come from the shared did-sdk layer; chain-sdk only re-exports types and adapts errors.
 
 Dependency direction:
 
@@ -29,12 +29,13 @@ There is one did-sdk base for both user-side and service-side use. chain-sdk is 
 | Concern | Owner |
 |---|---|
 | DID methods (`did:key`/`did:peer`), VC wallet/storage, VC/VP/disclosure verification mechanics, SD hashing, VC/VP signing inputs and proofs | did-sdk |
+| Anchor evidence types (`AnchorRecord`, `AnchorSubject`, `AnchorType`, `AnchorProof`, `AttestedAnchor`), G8 attestation verification, anchor lifecycle/VC-binding checks and `TrustAnchorStore` | did-sdk; chain-sdk re-exports the types and delegates verification |
 | Anchor and participant reads/writes, self-management, chain DID-record resolution, assertion signing, event subscription | chain-sdk |
 | VC selective-disclosure issuance/verification coordination with chain anchors, issuer authorization and credential status | chain-sdk (delegating the VC/SD mechanics to did-sdk) |
 | Service DIDs (`ServiceDID`/`IssuerDID`) and binding records; local DID lifecycle and state | did-sdk `SelfIdentityManager`, exposed through chain-sdk `LocalServiceIdentity`/`ServiceIdentityManager` |
 | Service-registry state | consumed by chain-sdk; registry administration is outside this API |
 | Private keys | `keyvault-core`; chain-sdk selects `KeyId`s and enforces namespaces |
-| Anchor-attestation signer | external service-side key; chain-sdk pins its `did:key` as `attestation_trust_root` and verifies proofs |
+| Anchor-attestation signer | external service-side key; chain-sdk pins its `did:key` as `attestation_trust_root` and delegates proof verification to did-sdk |
 | Centralized chain service transport and protocol | a separate service contract; this document defines only the SDK-visible boundary |
 
 **Non-goals.** chain-sdk is not a user-side application SDK and not a DID base replacement; it does not administer service-registry records; it does not implement the `Chain` backend; it provides no Python/Node/WASM bindings, hardware HSM integration, or BBS+ selective disclosure. The Centralized chain service's endpoint layout is not part of this document.
@@ -241,6 +242,10 @@ pub trait SelectiveDisclosure: Send + Sync {
 
 All records serialize with snake_case field names. Enum names are payload literals and carry no additional semantics in this contract.
 
+`AnchorRecord`, `AnchorSubject`, `AnchorType`, `AnchorProof` and `AttestedAnchor` are re-exported
+from did-sdk and have one data-model owner. `AnchorSummary` and `AnchorCreateOptions` remain
+chain-sdk service-side types.
+
 ### 3.4 Errors
 
 `ChainSdkError`:
@@ -258,6 +263,12 @@ All records serialize with snake_case field names. Enum names are payload litera
 | Service identity | `ServiceIdentityNotFound`, `ServiceIdentityBindingInvalid` |
 
 A did-sdk verification outcome with `verified = false` is exposed as `VerificationFailed(reason)` using the stable `did_sdk::VerificationReason`; other did-sdk errors map to a `ChainSdkError` variant. Confirmation failures map from did-sdk as `ConfirmationUnavailable`, `UserRejected`, or `Timeout`; disclosure verification failures use the dedicated SD variants.
+
+Shared `AnchorVerificationError` values are mapped as follows: proof/attestation failures become
+`AttestationInvalid`; revoked/expired anchors become `AnchorRevoked`/`AnchorExpired`; payload-hash
+mismatch becomes `AnchorPayloadMismatch`; wrong `IssuedVc` type, issuer mismatch, anchor-id
+mismatch and credential-hash failures become `InvalidArgument`; missing top-level `anchor_id`
+becomes `DisclosureMissing`.
 
 `KeyVaultError` is mapped through one function; no variant is string-matched:
 
@@ -430,7 +441,10 @@ The fields are joined by `\n` and the preimage ends with a trailing `\n`; `valid
 
 ### 6.2 Anchor attestation
 
-`verify_attested_anchor(attested, expected_anchor_id, expected_nonce, trust_root)` verifies:
+`verify_attested_anchor(attested, expected_anchor_id, expected_nonce, trust_root)` is a thin
+chain-sdk adapter over `did_sdk::anchor::verify_attested_anchor`; it maps all shared
+`AnchorVerificationError` values to `ChainSdkError::AttestationInvalid`. The shared verifier is
+the single implementation. It verifies:
 
 - `proof.version == 1`;
 - `proof.nonce` equals the caller's expected nonce;
@@ -438,7 +452,11 @@ The fields are joined by `\n` and the preimage ends with a trailing `\n`; `valid
 - `anchor_json` parses as `AnchorRecord` and its `anchor_id` equals the requested id;
 - Ed25519 proof over `AnchorAttestation-v1\n{nonce}\n{attested_at}\n{anchor_json}` with the pinned `did:key` public key and the hex-encoded signature.
 
-Failures are `AttestationInvalid`. The trust root is a `did:key` configured as `attestation_trust_root`; when present it must decode as a did:key, and rotation requires updating the pinned value. The signer is external to chain-sdk.
+Failures are `AttestationInvalid` at this service-side adapter. The trust root is a `did:key`
+configured as `attestation_trust_root`; when present it must decode as a did:key, and rotation
+requires updating the pinned value. The signer is external to chain-sdk. The shared did-sdk
+verifier also exposes a source-bound multi-root `TrustAnchorStore` for client hosts; chain-sdk's
+single-endpoint service configuration continues to use one configured root in this release.
 
 Centered on this:
 
@@ -449,6 +467,11 @@ Centered on this:
 ### 6.3 Trust boundaries for reads
 
 **Centralized anchor verification is attested; participant and service-registry reads are not.** Chain verification performs anchor reads through `get_anchor_for_verification`, which for Centralized verifies a nonce-bound attestation against `attestation_trust_root`. By contrast, `get_participant`, `get_participant_by_did`, `list_participants`, and `ServiceIdentityRegistry` reads rely on the configured chain service and endpoint TLS; they are not attested in this version. A party able to alter those reads through a compromised or misconfigured service can still alter issuer authorization. Those reads therefore remain a service-side security boundary: use a pinned/authenticated transport and a trustworthy service. In particular, SD verification's issuer-participant check uses `get_participant_by_did`, so that check depends on this boundary.
+
+This chain-sdk verification is for the service-side SDK and does not replace independent
+client-side verification. A trusted client host that treats a service path as an external
+proxy must still verify the raw anchor evidence with its own selected trust root (the shared
+did-sdk verifier/trust store is designed for that use).
 
 ---
 
@@ -488,10 +511,9 @@ Failure handling: if issuance fails after an anchor was created (for example, th
 1. An expected `challenge` or `domain` mismatch returns `Unauthorized`. The presentation must have disclosures (else `DisclosureMissing`), a holder proof, at least one credential, and at most 8 credentials (else `InvalidArgument`).
 2. did-sdk verification of the holder proof, challenge, VC proofs, disclosure digests, and `_sd_alg` runs through the assembled did-sdk base. A did-sdk verification result with `verified = false` becomes `VerificationFailed(reason)` (using `did_sdk::VerificationReason`; `CredentialInvalid` if the reason is absent); did-sdk disclosure errors retain their SD variants.
 3. Each credential's `credentialSubject.id` must equal the presentation holder; otherwise the result is `Unauthorized`.
-4. For each credential, the top-level `anchor_id` must exist (else `DisclosureMissing`) and is read with `get_anchor_for_verification` (authenticated/anchor-attested as described in §6.2–§6.3). Reject revoked (`AnchorRevoked`) and expired (`AnchorExpired`, where `valid_until != 0` and now is at or past it). The anchor must have type `IssuedVc` and `anchor.issuer_did == credential.issuer` (else `InvalidArgument`). The issuer participant is looked up by DID, must exist (`ParticipantDidNotFound`), be active (`ParticipantInactive`), and have `controller_did == credential.issuer` (`InvalidArgument` if not); its chain role must be `Issuer` or `ChainOwner` (else `Unauthorized`).
+4. For each credential, the top-level `anchor_id` must exist (else `DisclosureMissing`) and is read with `get_anchor_for_verification` (authenticated/anchor-attested as described in §6.2–§6.3). The shared did-sdk checks then run: reject revoked (`AnchorRevoked`) and expired (`AnchorExpired`, where `valid_until != 0` and now is at or past it), require anchor type `IssuedVc` and `anchor.issuer_did == credential.issuer` (else `InvalidArgument`), and compare the recomputed anchor payload hash with `anchor.payload_hash` (`AnchorPayloadMismatch`). The issuer participant is looked up by DID, must exist (`ParticipantDidNotFound`), be active (`ParticipantInactive`), and have `controller_did == credential.issuer` (`InvalidArgument` if not); its chain role must be `Issuer` or `ChainOwner` (else `Unauthorized`).
 5. If `credentialStatus` is present, every `anchorId` is resolved through the authenticated read path. The limits are 8 status entries per credential and 32 status anchors across the presentation. In this verification path, a `Revoked` status, unknown status, missing/unresolvable status anchor, or more than 8 entries on a credential causes `InvalidArgument`; transport failures propagate. The fact anchor's payload hash is not compared with the VC hash. A presentation credential without top-level `anchor_id` is not accepted by this SD profile; it can be checked separately with did-sdk's VC verification and `check_credential_status`.
-6. The VC's anchor payload hash is recomputed and compared with `anchor.payload_hash`; mismatch is `AnchorPayloadMismatch`.
-7. Success returns a report with per-credential `credential_anchor_ids` and `credential_disclosures`, the first credential's `anchor_id`, an aggregate `disclosed` map, and `undisclosed_count`. The method returns `verified = true` only on full success; failures are errors, not a report with `verified = false`.
+6. Success returns a report with per-credential `credential_anchor_ids` and `credential_disclosures`, the first credential's `anchor_id`, an aggregate `disclosed` map, and `undisclosed_count`. The method returns `verified = true` only on full success; failures are errors, not a report with `verified = false`.
 
 The verification read path (`get_anchor_for_verification`) is the only anchor read used for these security decisions. Participant reads are not attested and are subject to the boundary in §6.3.
 
@@ -597,7 +619,7 @@ Defaults include `mode = "mock"`, `role = "verifier"`, `participant_id = 0`, `ca
 
 ### 8.4 Build
 
-- Rust 1.88, edition 2024, `resolver = "3"`; `did-sdk` is pinned to `0.5.0-rc.1` (commit `09bcb8f`). `chain-sdk` re-exports `did_sdk`, `did_sdk::keyvault_core`, and the did-sdk types named in its API.
+- Rust 1.88, edition 2024, `resolver = "3"`; `did-sdk` is pinned to `0.5.0-rc.2` (commit `707dede`). `chain-sdk` re-exports `did_sdk`, `did_sdk::keyvault_core`, and the did-sdk types named in its API.
 - TLS uses `reqwest` with rustls and `tokio-tungstenite` with webpki roots; `native-tls`/`openssl` are not used.
 - There is no chain/subxt dependency in this version.
 
@@ -611,7 +633,7 @@ Defaults include `mode = "mock"`, `role = "verifier"`, `participant_id = 0`, `ca
 - Centralized anchor verification reads are nonce-bound and attestation-checked. Participant and service-registry reads are not attested and depend on the service-side trust boundary described in §6.3.
 - The attestation signer is external and pinned as a `did:key`; rotating it requires an explicit trust-root update.
 - Mock is a test/diagnostic backend: it has no attestations, ignores idempotency keys, and exposes fault injection and shared state. It must not be treated as a production verification authority.
-- VC/SD proof and disclosure verification rules are did-sdk's; chain-sdk does not weaken them. Verification reuses the did-sdk base for holder/VC/disclosure checks and adds anchor, issuer-participant, status, and payload-hash checks.
+- VC/SD proof and disclosure verification rules are did-sdk's; chain-sdk does not weaken them. Verification reuses the did-sdk base for holder/VC/disclosure checks and the shared did-sdk anchor verification layer for anchor proof, lifecycle, type/issuer and payload-hash checks; chain-sdk adds issuer-participant and service/status policy checks.
 - The privacy limits in §7.5 are contractual and must not be overstated.
 
 ---
@@ -621,4 +643,4 @@ Defaults include `mode = "mock"`, `role = "verifier"`, `participant_id = 0`, `ca
 - This document is the single normative source for chain-sdk's public interface; code comments and examples must not be read as extending it. did-sdk mechanics are governed by the did-sdk contract.
 - Any change to public traits, data types, error variants, configuration keys/environment variables, canonical JSON, attestation formats, the self-identity binding preimage, role/capability gates, or trust-root policy must update this document, the implementation, and the tests together.
 - Conformance is exercised by the repository's tests (including Mock/Centralized consistency, role and capability gates, key namespaces, vault injection, shared Mock state, SD issuance/verification, credential status, attestation verification, service identity, and did-sdk hash parity). Write-signature vectors are in `tests/fixtures/centralized_wire.json`.
-- did-sdk owns the VC/SD/VP and keyvault mechanics; where this document names them it defers to the did-sdk contract, and chain-sdk tests assert byte parity rather than redefining those formats.
+- did-sdk owns the VC/SD/VP, keyvault and anchor-evidence verification mechanics; where this document names them it defers to the did-sdk contract, and chain-sdk tests assert byte parity and shared-verifier behavior rather than redefining those formats.

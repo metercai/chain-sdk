@@ -24,7 +24,8 @@
 //! - **治理接口不在本 crate**：`register_participant` / `deactivate_participant` /
 //!   `update_operator` / `register_anchor_type` / `submit_delegated_anchor`
 //!   属于 `chain-owner-sdk`（S18）；
-//! - **锚定查询在本 crate**：`did-sdk` 不提供 `get_anchor`（R1 修订）。
+//! - **锚定查询在本 crate，验证在 did-sdk**：`did-sdk` 不提供 `get_anchor`，但提供
+//!   宿主传入 anchor 证据的验证与 trust store；chain-sdk 只适配错误并做服务侧策略。
 //!
 //! # 实现状态
 //!
