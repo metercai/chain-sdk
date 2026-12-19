@@ -2,7 +2,7 @@
 
 | Item | Value |
 |---|---|
-| Package | `chain-sdk` `0.4.0-rc.5` |
+| Package | `chain-sdk` `0.4.0-rc.6` |
 | Base | single `did-sdk` `0.5.0-rc.2` |
 | Nature | server-side Rust library (`ChainSdk` contract over Mock/Centralized backends) |
 | Backends | `Mock`, `Centralized`; the `Chain` backend is not implemented |
@@ -379,7 +379,7 @@ The `Chain` backend is not implemented. There is no chain-node/substrate depende
 
 ### 5.4 `did:web` resolution
 
-`resolve_did_web` accepts only `did:web` DIDs and fetches the did:web document over HTTPS. `ChainDidWebResolver` enforces a 10-second timeout, disables redirects and environment proxies, rejects literal localhost/private/non-global hosts and DNS results that resolve only to private/non-global addresses, limits response bodies to 1 MiB, and checks that the returned document id equals the requested DID. Successful documents are cached for 60 seconds (at most 256 entries); `with_cache_ttl(Duration::ZERO)` disables caching. Both roles can resolve; the `did_resolution` capability gates this method.
+`resolve_did_web` accepts only `did:web` DIDs and fetches the did:web document over HTTPS. `ChainDidWebResolver` enforces a 10-second timeout, disables redirects and environment proxies, rejects literal localhost/private/non-global hosts and DNS results that resolve only to private/non-global addresses, limits response bodies to 1 MiB, and checks that the returned document id equals the requested DID. Successful documents are cached for 60 seconds (at most 256 entries); `with_cache_ttl(Duration::ZERO)` disables caching. Both roles can resolve; the `did_resolution` capability gates this method. `ChainDidWebResolver::resolve_document` exposes the same hardened policy to service/host callers that need the raw did-sdk document (for example controller verification-method checks); it requires no ChainSdk role or key material.
 
 ### 5.5 Consistency
 

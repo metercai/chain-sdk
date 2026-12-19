@@ -134,6 +134,14 @@ impl ChainDidWebResolver {
         })
     }
 
+    /// Resolve a `did:web` DID using the resolver's hardened HTTPS policy.
+    ///
+    /// This is the same document resolution path used by did-sdk; exposing it
+    /// lets services reuse the security policy without duplicating it.
+    pub async fn resolve_document(&self, did: &str) -> Result<did_sdk::DidDocument, ChainSdkError> {
+        self.fetch(did).await.map_err(map_did_err)
+    }
+
     async fn fetch(&self, did: &str) -> Result<did_sdk::DidDocument, DidSdkError> {
         if self.cache_ttl > Duration::ZERO {
             let cache = self
