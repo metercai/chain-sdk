@@ -8,8 +8,6 @@
 //! - [`SdkRole::Issuer`]：**线性包含** Verifier 的全部读能力，额外加载两类
 //!   服务端密钥并允许写操作与断言签名（`Verifier ⊂ Issuer`）。
 //!
-//! 旧配置 `role = "app"` 通过 serde `alias` 映射为 `Issuer`，不是独立变体。
-//!
 //! # 两类服务端密钥与两个 namespace（S14）
 //!
 //! - `chain-account/`：sr25519，用于 extrinsic / HTTP 写请求体签名（内部
@@ -30,8 +28,8 @@
 //!
 //! # 实现状态
 //!
-//! 本提交是**初始化骨架**：公开契约已冻结，后端实现与测试按
-//! `docs/ChainSdk-Interface-Contract.md`。
+//! R1 pre-release：Mock/Centralized 后端与 did-sdk 0.5 服务签发/验证集成已实现；
+//! Substrate Chain 后端不在本预发布中。规范见 `docs/ChainSdk-Interface-Contract.md`。
 
 pub mod attestation;
 mod canonical;
@@ -43,6 +41,7 @@ pub mod error;
 pub mod events;
 pub mod keys;
 pub mod mock;
+mod request_policy;
 pub mod sd;
 pub mod service_identity;
 pub mod types;
@@ -65,8 +64,10 @@ pub use config::{
     build_mock_chain_sdk_with_vault, resolve_config,
 };
 pub use did::{resolve_did_key, verify_did_key_signature, verify_ed25519};
+pub use did_adapter::ChainDidWebResolver;
 pub use did_sdk;
 pub use did_sdk::keyvault_core;
+pub use did_sdk::{CredentialStatus, RequestHandler, VerifiableCredential, VerifiablePresentation};
 pub use error::ChainSdkError;
 pub use events::{EventData, Unsubscribe};
 pub use mock::{FailureRule, MockChainSdk, MockState, MockStateHandle};
@@ -75,15 +76,16 @@ pub use sd::{
     SdVerificationReport, SelectiveDisclosure,
 };
 pub use service_identity::{
-    ClientServiceBinding, IssuerInstance, IssuerInstanceRole, IssuerSigner, SelfIdentityBinding,
-    ServiceBindingState, ServiceBindingVerification, ServiceDidBinding, ServiceDidRole,
-    ServiceDidState, ServiceIdentity, ServiceIdentityManager, ServiceIdentityRegistry,
-    ServiceIdentityState, ServiceInstanceBinding, ServiceKind,
+    ClientServiceBinding, IssuerInstance, IssuerInstanceRole, IssuerSigner, LocalServiceIdentity,
+    SelfIdentityBinding, ServiceBindingState, ServiceBindingVerification, ServiceDidBinding,
+    ServiceDidRole, ServiceDidState, ServiceIdentity, ServiceIdentityManager,
+    ServiceIdentityRegistry, ServiceIdentityState, ServiceInstanceBinding, ServiceKind,
 };
 pub use types::{
-    AnchorCreateOptions, AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AssertionPurpose,
-    AttestedAnchor, BusinessType, ChainRole, DidDocument, DidRecord, Ed25519PublicKey,
-    Ed25519Signature, HealthStatus, ParticipantRecord, Sr25519Signature, VerificationMethod,
+    AnchorCreateOptions, AnchorProof, AnchorRecord, AnchorSubject, AnchorSummary, AnchorType,
+    AssertionPurpose, AttestedAnchor, BusinessType, ChainRole, DidDocument, DidRecord,
+    Ed25519PublicKey, Ed25519Signature, HealthStatus, ParticipantRecord, Sr25519Signature,
+    VerificationMethod,
 };
 
 /// 三个后端共享的构造状态。
@@ -105,6 +107,47 @@ pub(crate) struct SdkCore {
 }
 
 impl SdkCore {
+    pub(crate) fn require_did_resolution(&self) -> Result<(), ChainSdkError> {
+        if self.config.capabilities.did_resolution {
+            Ok(())
+        } else {
+            Err(ChainSdkError::Unsupported(
+                "did_resolution capability is disabled".into(),
+            ))
+        }
+    }
+
+    /// Forward the host confirmation policy to the assembled did-sdk.
+    pub(crate) fn set_request_handler(&self, handler: Arc<dyn did_sdk::RequestHandler>) {
+        if let Some(did) = &self.did {
+            did.set_request_handler(crate::request_policy::wrap_request_handler(handler));
+        }
+    }
+
+    /// Load both configured issuer keys without signing anything.
+    pub(crate) async fn preflight_keys(&self) -> Result<(), ChainSdkError> {
+        if self.role != SdkRole::Issuer {
+            return Ok(());
+        }
+        let vault = self
+            .vault
+            .as_ref()
+            .ok_or_else(|| ChainSdkError::SignerUnavailable("issuer requires KeyVault".into()))?;
+        let keys = self
+            .keys
+            .as_ref()
+            .ok_or_else(|| ChainSdkError::SignerUnavailable("keys not loaded".into()))?;
+        vault
+            .load(&keys.chain_account)
+            .await
+            .map_err(crate::error::map_vault_err)?;
+        vault
+            .load(&keys.participant_did)
+            .await
+            .map_err(crate::error::map_vault_err)?;
+        Ok(())
+    }
+
     /// 统一断言签名入口：三个后端共用。
     pub(crate) async fn sign_participant_assertion(
         &self,
@@ -151,7 +194,21 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
     /// 本参与方的 `did:web`（selective disclosure 签发时的 `issuer` 字段）。
     fn participant_did(&self) -> &str;
 
+    /// 安装 did-sdk 服务签发使用的 host 确认策略。
+    ///
+    /// chain-sdk 不提供 AutoConfirm 默认值；未安装时 `issue_sd_credential`
+    /// 会 fail closed 为 `ConfirmationUnavailable`。
+    fn set_request_handler(&self, handler: Arc<dyn did_sdk::RequestHandler>);
+
+    /// Effective runtime capabilities after role convergence.
+    fn capabilities(&self) -> crate::config::Capabilities;
+
     // ===== 连接管理 =====
+
+    /// 启动前预检：Issuer 验证两类配置密钥可加载；Verifier 为 no-op。
+    ///
+    /// 构造工厂是同步的，无法 await KeyVault；宿主应在开始服务前调用本方法。
+    async fn preflight(&self) -> Result<(), ChainSdkError>;
 
     /// 健康检查。返回当前后端模式、是否可用以及（可选）区块高度。
     async fn health_check(&self) -> Result<HealthStatus, ChainSdkError>;
@@ -160,6 +217,14 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
 
     /// 按 `anchor_id` 查询锚定记录。
     async fn get_anchor(&self, anchor_id: &str) -> Result<AnchorRecord, ChainSdkError>;
+
+    /// 绕过缓存读取当前锚定记录，供状态/签名验证路径使用。
+    ///
+    /// 默认回退到 `get_anchor`；支持缓存的实现必须覆盖，以免外部撤销在
+    /// TTL 内仍被验证为有效。
+    async fn get_anchor_fresh(&self, anchor_id: &str) -> Result<AnchorRecord, ChainSdkError> {
+        self.get_anchor(anchor_id).await
+    }
 
     /// G8：按 `anchor_id` 获取带 nonce 的 chain-owner attestation。
     async fn get_anchor_attested(
@@ -174,6 +239,32 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
         anchor_type: Option<AnchorType>,
         submitter_id: Option<u32>,
     ) -> Result<Vec<AnchorRecord>, ChainSdkError>;
+
+    /// Public, subject-scoped anchor discovery.
+    ///
+    /// The latest chain-owner public list endpoint requires a non-empty subject
+    /// and returns the [`AnchorSummary`] projection (active records only). The
+    /// legacy [`ChainSdk::list_anchors`] method cannot satisfy that endpoint;
+    /// this method is the subject-scoped path.
+    async fn list_anchors_by_subject(
+        &self,
+        subject: &str,
+        anchor_type: Option<AnchorType>,
+    ) -> Result<Vec<AnchorSummary>, ChainSdkError>;
+
+    /// Resolve W3C `credentialStatus.anchorId` references through chain anchors.
+    ///
+    /// `Ok(None)` means the credential has no `credentialStatus`. A present
+    /// status with no resolvable `anchorId` is `Unknown`; transport failures
+    /// propagate so callers fail closed. This is separate from the top-level
+    /// IssuedVc credential-anchor check and never compares the fact anchor's
+    /// payload hash to the VC hash.
+    async fn check_credential_status(
+        &self,
+        vc: &did_sdk::VerifiableCredential,
+    ) -> Result<Option<did_sdk::CredentialStatus>, ChainSdkError> {
+        crate::sd::check_credential_status(self, vc).await
+    }
 
     // ===== 参与方读（两角色均可） =====
 
@@ -254,7 +345,9 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
 
     /// 用 `participant-did/`（ed25519）密钥对载荷签名。
     ///
-    /// Verifier 调用返回 [`ChainSdkError::SignerUnavailable`]。
+    /// `purpose` is advisory and is not part of the signed bytes; callers must
+    /// domain-separate the payload. Verifier calls return
+    /// [`ChainSdkError::SignerUnavailable`].
     async fn sign_participant_assertion(
         &self,
         payload: &[u8],

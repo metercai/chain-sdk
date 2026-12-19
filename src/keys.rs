@@ -41,9 +41,9 @@ pub(crate) struct LoadedKeys {
 /// `participant_did` may be in `participant-did/` (generic) or `issuer-did/` (AIMail
 /// service participant using IssuerDID, M3 Self Identity supplement D5).
 ///
-/// **不做** `vault.load`：`load` 是异步的，由 [`crate::ChainSdk::health_check`]
-/// 或第一次签名时触发；缺失密钥经 [`crate::error::map_vault_err`] 映射为
-/// `SignerUnavailable`。
+/// **不做** `vault.load`：`load` 是异步的，宿主应在启动时调用
+/// [`crate::ChainSdk::preflight`]，之后第一次签名也会按需加载；缺失密钥经
+/// [`crate::error::map_vault_err`] 映射为 `SignerUnavailable`。
 pub(crate) fn load_keys(
     _vault: &dyn KeyVault,
     keys: &KeyVaultKeys,
@@ -55,8 +55,11 @@ pub(crate) fn load_keys(
     })
 }
 
-/// 仅校验配置中的两个 `KeyId` 前缀，不构造 [`LoadedKeys`]。
-pub(crate) fn validate_configured_keys(keys: &KeyVaultKeys) -> Result<(), ChainSdkError> {
+/// 校验配置中的两个 `KeyId` 前缀，不构造内部 `LoadedKeys`。
+///
+/// Exposed so hosts such as chain-owner-sdk can use the same namespace rules
+/// instead of reimplementing them.
+pub fn validate_configured_keys(keys: &KeyVaultKeys) -> Result<(), ChainSdkError> {
     validate_key_id(&keys.operator, KeyNamespace::ChainAccount)?;
     let participant_key = KeyId(keys.participant_did.clone());
     if participant_key.namespace() != Some(KeyNamespace::ParticipantDid)

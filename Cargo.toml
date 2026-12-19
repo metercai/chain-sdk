@@ -1,10 +1,10 @@
 [package]
 name = "chain-sdk"
-version = "0.3.2"
+version = "0.4.0-rc.1"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
-description = "ChainSdk: chain-capability contract (Mock/Centralized/Chain) for Verifier/Issuer with two service-side key namespaces"
+description = "ChainSdk: chain-capability contract (Mock/Centralized) for Verifier/Issuer with two service-side key namespaces"
 repository = "https://github.com/metercai/chain-sdk"
 readme = "README.md"
 keywords = ["did", "vc", "substrate", "chain", "sdk"]
@@ -17,7 +17,7 @@ members = ["."]
 default-members = ["."]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.4.0-rc.1"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -26,7 +26,8 @@ repository = "https://github.com/metercai/chain-sdk"
 [workspace.dependencies]
 # did-sdk is the base SDK; its internal keyvault-core module is consumed through
 # did_sdk::keyvault_core, never as a separate dependency.
-did-sdk = { git = "https://github.com/metercai/did-sdk", tag = "v0.4.0" }
+# R1 audit pin: did-sdk 0.5 pre-release (R0 credential layer, no final 0.5.0 tag yet).
+did-sdk = { git = "https://github.com/metercai/did-sdk", rev = "d75c5fec596a088e995efc65d3d6ff3a06195ecd" }
 
 async-trait = "0.1.91"
 async-lock = "3"
@@ -89,18 +90,6 @@ serial_test = { workspace = true }
 temp-env = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing-subscriber = { workspace = true }
-
-[features]
-default = []
-# 能力子集（S17）：仅做 feature 门控，避免 Verifier 拉入全量依赖。
-did-resolution = []
-vc-wallet = []
-issuer-signing = []
-# VC salted-hash selective disclosure (see spec §7).
-selective-disclosure = []
-# 未来密钥后端扩展点。
-device-keystore = []
-server-keystore = []
 
 [[example]]
 name = "mini_cli"

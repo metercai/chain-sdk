@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::events::SubscriptionTable;
 use crate::role_gate::RoleGate;
 use crate::{
-    AnchorCreateOptions, AnchorRecord, AnchorType, AssertionPurpose, AttestedAnchor, ChainSdk,
-    ChainSdkError, DidDocument, DidRecord, Ed25519PublicKey, Ed25519Signature, EventData,
+    AnchorCreateOptions, AnchorRecord, AnchorSummary, AnchorType, AssertionPurpose, AttestedAnchor,
+    ChainSdk, ChainSdkError, DidDocument, DidRecord, Ed25519PublicKey, Ed25519Signature, EventData,
     HealthStatus, ParticipantRecord, SdkCore, SdkRole, Unsubscribe,
 };
 
@@ -367,6 +367,10 @@ impl RoleGate for CentralizedChainSdk {
         self.core.role
     }
 
+    fn issuer_signing_enabled(&self) -> bool {
+        self.core.config.capabilities.issuer_signing
+    }
+
     fn self_participant_id(&self) -> u32 {
         self.core.config.participant_id
     }
@@ -376,6 +380,18 @@ impl RoleGate for CentralizedChainSdk {
 impl ChainSdk for CentralizedChainSdk {
     fn participant_did(&self) -> &str {
         &self.core.config.participant.controller_did
+    }
+
+    fn capabilities(&self) -> crate::config::Capabilities {
+        self.core.config.capabilities
+    }
+
+    fn set_request_handler(&self, handler: Arc<dyn did_sdk::RequestHandler>) {
+        self.core.set_request_handler(handler);
+    }
+
+    async fn preflight(&self) -> Result<(), ChainSdkError> {
+        self.core.preflight_keys().await
     }
 
     async fn health_check(&self) -> Result<HealthStatus, ChainSdkError> {
@@ -427,6 +443,24 @@ impl ChainSdk for CentralizedChainSdk {
         Ok(anchor)
     }
 
+    async fn get_anchor_fresh(&self, anchor_id: &str) -> Result<AnchorRecord, ChainSdkError> {
+        let url = self.url(&["anchors", anchor_id])?;
+        let anchor = self
+            .fetch_optional::<AnchorRecord>(url, "get_anchor")
+            .await?
+            .ok_or_else(|| ChainSdkError::AnchorNotFound(anchor_id.to_string()))?;
+        if self.ttl_secs > 0 {
+            self.anchors.write().await.insert(
+                anchor_id.to_string(),
+                CacheEntry {
+                    value: anchor.clone(),
+                    inserted: Instant::now(),
+                },
+            );
+        }
+        Ok(anchor)
+    }
+
     async fn list_anchors(
         &self,
         anchor_type: Option<AnchorType>,
@@ -443,6 +477,29 @@ impl ChainSdk for CentralizedChainSdk {
             }
         }
         self.fetch_required::<Vec<AnchorRecord>>(url, "list_anchors")
+            .await
+    }
+
+    async fn list_anchors_by_subject(
+        &self,
+        subject: &str,
+        anchor_type: Option<AnchorType>,
+    ) -> Result<Vec<AnchorSummary>, ChainSdkError> {
+        let subject = subject.trim();
+        if subject.is_empty() {
+            return Err(ChainSdkError::InvalidArgument(
+                "subject is required for anchor listing".into(),
+            ));
+        }
+        let mut url = self.url(&["anchors"])?;
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("subject", subject);
+            if let Some(anchor_type) = anchor_type.as_ref() {
+                query.append_pair("anchor_type", anchor_type.as_str());
+            }
+        }
+        self.fetch_required::<Vec<AnchorSummary>>(url, "list_anchors_by_subject")
             .await
     }
 
@@ -472,11 +529,13 @@ impl ChainSdk for CentralizedChainSdk {
     }
 
     async fn resolve_did(&self, did: &str) -> Result<Option<DidRecord>, ChainSdkError> {
+        self.core.require_did_resolution()?;
         let url = self.url(&["dids", did])?;
         self.fetch_optional::<DidRecord>(url, "resolve_did").await
     }
 
     fn resolve_did_key(&self, did: &str) -> Result<Ed25519PublicKey, ChainSdkError> {
+        self.core.require_did_resolution()?;
         let port = self
             .core
             .did
@@ -486,6 +545,7 @@ impl ChainSdk for CentralizedChainSdk {
     }
 
     async fn resolve_did_web(&self, did: &str) -> Result<DidDocument, ChainSdkError> {
+        self.core.require_did_resolution()?;
         let port = self
             .core
             .did
@@ -502,11 +562,20 @@ impl ChainSdk for CentralizedChainSdk {
         let mut url = self.url(&["anchors", anchor_id, "attested"])?;
         url.query_pairs_mut().append_pair("nonce", nonce);
         let attested = self
-            .fetch_required::<AttestedAnchor>(url, "get_anchor_attested")
-            .await?;
-        if let Some(trust_root) = self.core.config.attestation_trust_root.as_deref() {
-            crate::verify_attested_anchor(&attested, anchor_id, nonce, trust_root)?;
-        }
+            .fetch_optional::<AttestedAnchor>(url, "get_anchor_attested")
+            .await?
+            .ok_or_else(|| ChainSdkError::AnchorNotFound(anchor_id.to_string()))?;
+        let trust_root = self
+            .core
+            .config
+            .attestation_trust_root
+            .as_deref()
+            .ok_or_else(|| {
+                ChainSdkError::ConfigError(
+                    "attestation_trust_root is required to verify get_anchor_attested".into(),
+                )
+            })?;
+        crate::verify_attested_anchor(&attested, anchor_id, nonce, trust_root)?;
         Ok(attested)
     }
 
@@ -745,7 +814,9 @@ impl crate::service_identity::ServiceIdentityRegistry for CentralizedChainSdk {
         service_id: &str,
     ) -> Result<crate::service_identity::ServiceIdentity, ChainSdkError> {
         let url = self.url(&["services", service_id])?;
-        self.fetch_required(url, "get_service_identity").await
+        self.fetch_optional(url, "get_service_identity")
+            .await?
+            .ok_or_else(|| ChainSdkError::ServiceIdentityNotFound(service_id.to_string()))
     }
 
     async fn verify_delegation(
@@ -803,11 +874,16 @@ impl crate::service_identity::ServiceIdentityRegistry for CentralizedChainSdk {
                 reason: Some("binding is not registered".into()),
             });
         };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
         let valid = matching.state == ServiceDidState::Active
             && matching.did == binding.subject_did
             && matching.role == role
             && matching.authority == binding.authority
-            && matching.epoch == binding.epoch;
+            && matching.epoch == binding.epoch
+            && matching.is_valid_at(now);
         Ok(ServiceBindingVerification {
             valid,
             reason: if valid {

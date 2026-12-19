@@ -19,7 +19,7 @@ fn credential() -> VerifiableCredential {
             "id": "did:key:zHolder",
             "idCardNumber": "110101199001011234",
             "_sd": ["hash-1", "hash-2"],
-            "_sd_alg": "sha-256"
+            "_sd_alg": "sha-256-v2"
         }),
         proof: Some(did_sdk::Proof {
             type_: "Ed25519Signature2020".into(),
@@ -27,6 +27,7 @@ fn credential() -> VerifiableCredential {
             verification_method: "did:key:zIssuer#key-1".into(),
             jws: "zSig".into(),
         }),
+        credential_status: None,
         anchor_id: Some("anchor:1".into()),
     }
 }
@@ -94,6 +95,6 @@ fn disclosure_digest_matches_did_sdk() {
     );
     assert_eq!(
         chain_sdk::sd::disclosure_digest(&disclosure).unwrap(),
-        "XGuolHxMRBLapsPiERv_dGyHZObbvA3efbPCxjsfbZA"
+        "6PQn1bHhZ7HvRIw18Pli-D5E1WuhAkLI70p_GqfCvAc"
     );
 }

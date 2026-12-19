@@ -1,5 +1,5 @@
 //! Selective-disclosure verification (V1–V7): holder/VC signatures, disclosure hashes,
-//! anchor lifecycle — using `did-sdk` v0.2 VP types and `VP-SD-v1`.
+//! anchor lifecycle — using did-sdk 0.5 VP types and SD v2.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -11,13 +11,13 @@ use chain_sdk::config::{
 };
 use chain_sdk::sd::{SdDisclosure, SdExpected, SdIssueRequest, vp_signing_input};
 use chain_sdk::{
-    AnchorType, ChainSdk, ChainSdkError, MockChainSdk, MockState, SelectiveDisclosure,
-    build_mock_chain_sdk_with_state,
+    AnchorCreateOptions, AnchorSubject, AnchorType, ChainSdk, ChainSdkError, MockChainSdk,
+    MockState, SelectiveDisclosure, build_mock_chain_sdk_with_state,
 };
 use did_sdk::keyvault_core::{
     FileKeystore, KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
 };
-use did_sdk::{Proof, VerifiableCredential, VerifiablePresentation};
+use did_sdk::{AutoConfirmHandler, Proof, VerifiableCredential, VerifiablePresentation};
 use secrecy::SecretString;
 
 const CHALLENGE: &str = "challenge-1";
@@ -31,6 +31,17 @@ fn temp_vc_path() -> std::path::PathBuf {
 
 fn fixture_state() -> MockState {
     MockState::from_json_str(include_str!("fixtures/mock_state.json")).unwrap()
+}
+
+fn fixture_state_with_issuer(issuer: &str) -> MockState {
+    let mut state = fixture_state();
+    state
+        .participants
+        .get_mut(&4)
+        .expect("fixture participant 4")
+        .controller_did = issuer.to_string();
+    state.did_participant.insert(issuer.to_string(), 4);
+    state
 }
 
 async fn issuer_sdk() -> (tempfile::TempDir, Arc<MockChainSdk>) {
@@ -58,7 +69,7 @@ async fn issuer_sdk() -> (tempfile::TempDir, Arc<MockChainSdk>) {
         role: SdkRole::Issuer,
         participant_id: 4,
         participant: ParticipantConfig {
-            controller_did: issuer_did,
+            controller_did: issuer_did.clone(),
         },
         did: DidConfig {
             vc_storage_path: temp_vc_path(),
@@ -77,7 +88,9 @@ async fn issuer_sdk() -> (tempfile::TempDir, Arc<MockChainSdk>) {
         resolved_password: Some(password),
         ..Default::default()
     };
-    let sdk = build_mock_chain_sdk_with_state(&config, fixture_state()).unwrap();
+    let sdk =
+        build_mock_chain_sdk_with_state(&config, fixture_state_with_issuer(&issuer_did)).unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
     (dir, sdk)
 }
 
@@ -97,7 +110,9 @@ fn request(subject: &str, valid_until: u64) -> SdIssueRequest {
         ],
         anchor_type: AnchorType::IssuedVc,
         valid_until,
+        anchor_options: Default::default(),
         expiration_date: Some("2036-01-01T00:00:00Z".into()),
+        credential_status: None,
     }
 }
 
@@ -174,6 +189,7 @@ async fn verify_subset_disclosure() {
     let (_dir, sdk) = issuer_sdk().await;
     let holder = holder().await;
     let issued = sdk
+        .clone()
         .issue_sd_credential(request(&holder.did, 0))
         .await
         .unwrap();
@@ -204,6 +220,7 @@ async fn wrong_challenge_is_rejected() {
     let (_dir, sdk) = issuer_sdk().await;
     let holder = holder().await;
     let issued = sdk
+        .clone()
         .issue_sd_credential(request(&holder.did, 0))
         .await
         .unwrap();
@@ -221,6 +238,7 @@ async fn tampered_disclosure_is_rejected() {
     let (_dir, sdk) = issuer_sdk().await;
     let holder = holder().await;
     let issued = sdk
+        .clone()
         .issue_sd_credential(request(&holder.did, 0))
         .await
         .unwrap();
@@ -241,6 +259,7 @@ async fn duplicate_disclosure_is_rejected() {
     let (_dir, sdk) = issuer_sdk().await;
     let holder = holder().await;
     let issued = sdk
+        .clone()
         .issue_sd_credential(request(&holder.did, 0))
         .await
         .unwrap();
@@ -266,6 +285,7 @@ async fn tampered_credential_is_rejected() {
     let (_dir, sdk) = issuer_sdk().await;
     let holder = holder().await;
     let issued = sdk
+        .clone()
         .issue_sd_credential(request(&holder.did, 0))
         .await
         .unwrap();
@@ -286,6 +306,7 @@ async fn revoked_anchor_is_rejected() {
     let (_dir, sdk) = issuer_sdk().await;
     let holder = holder().await;
     let issued = sdk
+        .clone()
         .issue_sd_credential(request(&holder.did, 0))
         .await
         .unwrap();
@@ -304,6 +325,7 @@ async fn expired_anchor_is_rejected() {
     let (_dir, sdk) = issuer_sdk().await;
     let holder = holder().await;
     let issued = sdk
+        .clone()
         .issue_sd_credential(request(&holder.did, 1))
         .await
         .unwrap();
@@ -314,4 +336,84 @@ async fn expired_anchor_is_rejected() {
         .await
         .unwrap_err();
     assert!(matches!(error, ChainSdkError::AnchorExpired(_)));
+}
+
+#[tokio::test]
+async fn credential_subject_must_match_the_presenting_holder() {
+    let (_dir, sdk) = issuer_sdk().await;
+    let owner = holder().await;
+    let other = holder().await;
+    let issued = sdk
+        .clone()
+        .issue_sd_credential(request(&owner.did, 0))
+        .await
+        .unwrap();
+    let presentation = present(
+        &other,
+        &issued.credential,
+        issued.disclosures.clone(),
+        CHALLENGE,
+    )
+    .await;
+
+    let error = sdk
+        .verify_sd_presentation(&presentation, &expected())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::Unauthorized(_)));
+}
+
+#[tokio::test]
+async fn credential_status_fact_anchor_is_checked_during_verification() {
+    let (_dir, sdk) = issuer_sdk().await;
+    let holder = holder().await;
+    let fact_anchor = sdk
+        .create_anchor_with_options(
+            AnchorType::EmailBinding,
+            "blake2b:fact",
+            0,
+            AnchorCreateOptions {
+                subject: Some(AnchorSubject::Email("alice@example.com".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut request = request(&holder.did, 0);
+    request.credential_status = Some(serde_json::json!({
+        "type": "EmailBindingStatus",
+        "anchorId": fact_anchor.clone(),
+    }));
+    let issued = sdk.clone().issue_sd_credential(request).await.unwrap();
+    let presentation = present(&holder, &issued.credential, vec![], CHALLENGE).await;
+    let report = sdk
+        .verify_sd_presentation(&presentation, &expected())
+        .await
+        .unwrap();
+    assert!(report.verified);
+
+    sdk.revoke_anchor(&fact_anchor).await.unwrap();
+    let error = sdk
+        .verify_sd_presentation(&presentation, &expected())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn unsupported_credential_status_entry_blocks_sd_verification() {
+    let (_dir, sdk) = issuer_sdk().await;
+    let holder = holder().await;
+    let mut request = request(&holder.did, 0);
+    request.credential_status = Some(serde_json::json!([{
+        "type": "StatusList2021Credential",
+        "id": "https://example.com/status/1",
+    }]));
+    let issued = sdk.clone().issue_sd_credential(request).await.unwrap();
+    let presentation = present(&holder, &issued.credential, vec![], CHALLENGE).await;
+    let error = sdk
+        .verify_sd_presentation(&presentation, &expected())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::InvalidArgument(_)));
 }

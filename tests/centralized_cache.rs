@@ -101,3 +101,20 @@ async fn cache_disabled_with_zero_ttl() {
 
     server.verify().await;
 }
+
+#[tokio::test]
+async fn fresh_read_bypasses_ttl_cache() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/anchors/a1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(anchor_json()))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let sdk = build_centralized_chain_sdk(&config(&server, 60)).unwrap();
+    sdk.get_anchor("a1").await.unwrap();
+    sdk.get_anchor_fresh("a1").await.unwrap();
+
+    server.verify().await;
+}

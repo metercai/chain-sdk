@@ -82,3 +82,51 @@ async fn legacy_create_still_omits_optional_fields() {
     assert_eq!(record.subject, None);
     assert_eq!(record.public_payload, None);
 }
+
+#[tokio::test]
+async fn subject_listing_is_filtered_to_active_subject_matches() {
+    let sdk = build_mock_chain_sdk_with_state(&issuer_config(), fixture_state()).unwrap();
+    let alice = sdk
+        .create_anchor_with_options(
+            AnchorType::KeyEncryption,
+            "blake2b:alice",
+            0,
+            AnchorCreateOptions {
+                subject: Some(AnchorSubject::Email("alice@example.com".into())),
+                public_payload: Some(json!({"enc_pub_b64": "AAAA"})),
+                service_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    sdk.create_anchor_with_options(
+        AnchorType::KeyEncryption,
+        "blake2b:bob",
+        0,
+        AnchorCreateOptions {
+            subject: Some(AnchorSubject::Email("bob@example.com".into())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let listed = sdk
+        .list_anchors_by_subject("ALICE@EXAMPLE.COM", Some(AnchorType::KeyEncryption))
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].anchor_id, alice);
+    assert_eq!(
+        listed[0].public_payload,
+        Some(json!({"enc_pub_b64": "AAAA"}))
+    );
+
+    sdk.revoke_anchor(&alice).await.unwrap();
+    assert!(
+        sdk.list_anchors_by_subject("alice@example.com", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

@@ -5,13 +5,16 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chain_sdk::{
-    ChainSdkError, SelfIdentityBinding, ServiceBindingVerification, ServiceDidBinding,
-    ServiceDidRole, ServiceDidState, ServiceIdentity, ServiceIdentityManager,
+    ChainSdkError, LocalServiceIdentity, SelfIdentityBinding, ServiceBindingVerification,
+    ServiceDidBinding, ServiceDidRole, ServiceDidState, ServiceIdentity, ServiceIdentityManager,
     ServiceIdentityRegistry, ServiceIdentityState, ServiceKind,
 };
 use did_sdk::keyvault_core::crypto::account_id_to_ss58;
 use did_sdk::keyvault_core::{KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore};
-use did_sdk::{SelfIdentityBindingProvider, SelfIdentityManager};
+use did_sdk::{
+    FileSelfIdentityStateStore, MemorySelfIdentityStateStore, SelfIdentityBindingProvider,
+    SelfIdentityManager,
+};
 
 struct TestRegistry {
     identity: ServiceIdentity,
@@ -40,12 +43,17 @@ impl ServiceIdentityRegistry for TestRegistry {
     }
 }
 
-fn did_manager(namespace: KeyNamespace) -> Arc<SelfIdentityManager> {
-    Arc::new(SelfIdentityManager::new(
-        Arc::new(MemoryKeystore::new()),
-        namespace,
-        None,
-    ))
+async fn did_manager(namespace: KeyNamespace) -> Arc<SelfIdentityManager> {
+    Arc::new(
+        SelfIdentityManager::open(
+            Arc::new(MemoryKeystore::new()),
+            namespace,
+            None,
+            Arc::new(MemorySelfIdentityStateStore::new()),
+        )
+        .await
+        .unwrap(),
+    )
 }
 
 fn identity(service_id: &str) -> ServiceIdentity {
@@ -121,6 +129,14 @@ async fn credential_signature_and_time_validation() {
     tampered.service_id = "service:other".into();
     assert!(tampered.verify_signature().is_err());
 
+    let mut ambiguous_roles = binding.clone();
+    ambiguous_roles.roles = vec!["service,bad".into()];
+    assert!(ambiguous_roles.verify_signature().is_err());
+
+    let mut injected_field = binding.clone();
+    injected_field.scope_id = "scope\nextra".into();
+    assert!(injected_field.verify_signature().is_err());
+
     let mut expired = binding;
     expired.valid_until = Some(10);
     assert!(!expired.is_valid_at(11));
@@ -132,10 +148,11 @@ async fn manager_reads_and_verifies_bindings() {
         identity: identity("service:base"),
     };
     let manager = ServiceIdentityManager::new(
-        did_manager(KeyNamespace::ServiceDid),
-        did_manager(KeyNamespace::IssuerDid),
+        did_manager(KeyNamespace::ServiceDid).await,
+        did_manager(KeyNamespace::IssuerDid).await,
         Arc::new(registry),
-    );
+    )
+    .unwrap();
     let service = manager.service_identity("service:base").await.unwrap();
     assert_eq!(service.service_id, "service:base");
     assert_eq!(
@@ -194,10 +211,11 @@ async fn manager_generates_local_service_and_issuer_dids() {
         identity: identity("service:base"),
     };
     let manager = ServiceIdentityManager::new(
-        did_manager(KeyNamespace::ServiceDid),
-        did_manager(KeyNamespace::IssuerDid),
+        did_manager(KeyNamespace::ServiceDid).await,
+        did_manager(KeyNamespace::IssuerDid).await,
         Arc::new(registry),
-    );
+    )
+    .unwrap();
     let service = manager
         .generate_local_service_did(Some("service"))
         .await
@@ -209,4 +227,96 @@ async fn manager_generates_local_service_and_issuer_dids() {
     assert!(service.active_did.starts_with("did:key:"));
     assert!(issuer.active_did.starts_with("did:key:"));
     assert_ne!(service.active_did, issuer.active_did);
+}
+
+#[tokio::test]
+async fn expired_or_inactive_service_bindings_are_not_active() {
+    let mut expired = identity("service:base");
+    expired.service_dids[0].valid_until = Some(1);
+    expired.issuer_did.as_mut().unwrap().valid_until = Some(1);
+    let registry = TestRegistry { identity: expired };
+    let manager = ServiceIdentityManager::new(
+        did_manager(KeyNamespace::ServiceDid).await,
+        did_manager(KeyNamespace::IssuerDid).await,
+        Arc::new(registry),
+    )
+    .unwrap();
+    assert!(
+        manager
+            .active_service_dids("service:base")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(manager.issuer_did("service:base").await.unwrap().is_none());
+    assert!(manager.bindings("service:base").await.unwrap().is_empty());
+
+    let mut revoked = identity("service:base");
+    revoked.state = ServiceIdentityState::Revoked;
+    let registry = TestRegistry { identity: revoked };
+    let manager = ServiceIdentityManager::new(
+        did_manager(KeyNamespace::ServiceDid).await,
+        did_manager(KeyNamespace::IssuerDid).await,
+        Arc::new(registry),
+    )
+    .unwrap();
+    assert!(
+        manager
+            .active_service_dids("service:base")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(manager.issuer_did("service:base").await.unwrap().is_none());
+    assert!(manager.bindings("service:base").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn local_identity_helper_requires_explicit_adoption_and_persists_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault: Arc<dyn KeyVault> = Arc::new(MemoryKeystore::new());
+    let existing = vault
+        .generate(KeyNamespace::ServiceDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let service_path = dir.path().join("service-state.json");
+    let issuer_path = dir.path().join("issuer-state.json");
+    let helper = LocalServiceIdentity::open(
+        Arc::clone(&vault),
+        Arc::new(FileSelfIdentityStateStore::new(&service_path)),
+        Arc::new(FileSelfIdentityStateStore::new(&issuer_path)),
+    )
+    .await
+    .unwrap();
+
+    assert!(helper.list_service_dids().await.unwrap().is_empty());
+    let (service, issuer) = helper.adopt_existing_keys().await.unwrap();
+    assert_eq!(service.len(), 1);
+    assert!(issuer.is_empty());
+    assert_eq!(
+        helper
+            .find_active_service_did(&existing.0)
+            .await
+            .unwrap()
+            .unwrap()
+            .key_id,
+        existing
+    );
+    drop(helper);
+
+    let reopened = LocalServiceIdentity::open(
+        vault,
+        Arc::new(FileSelfIdentityStateStore::new(&service_path)),
+        Arc::new(FileSelfIdentityStateStore::new(&issuer_path)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.list_service_dids().await.unwrap().len(), 1);
+    assert!(
+        reopened
+            .find_active_service_did(&existing.0)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

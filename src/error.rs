@@ -62,12 +62,21 @@ pub enum ChainSdkError {
     /// 用户拒绝签名。来源：`KeyVaultError::UserRejected` 1:1 透传。
     #[error("User rejected signing")]
     UserRejected,
+    /// 需要用户确认但未安装请求处理器。
+    #[error("No request handler is installed")]
+    ConfirmationUnavailable,
+    /// 用户确认超时。
+    #[error("User confirmation timeout")]
+    Timeout,
     /// Disclosure 重算哈希不在 `_sd` 数组中。
     #[error("Disclosure hash mismatch")]
     DisclosureHashMismatch,
     /// 同一属性被多次披露。
     #[error("Duplicate disclosure: {0}")]
     DisclosureDuplicate(String),
+    /// 披露哈希匹配到多个凭证，归属不唯一。
+    #[error("Ambiguous disclosure: {0}")]
+    DisclosureAmbiguous(String),
     /// VC 缺少 `_sd` / `_sd_alg`，或 VP 缺少必要的 disclosures。
     #[error("Missing selective disclosure data: {0}")]
     DisclosureMissing(String),

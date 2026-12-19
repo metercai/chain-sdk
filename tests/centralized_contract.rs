@@ -9,7 +9,7 @@ use chain_sdk::config::{
     ChainSdkConfig, ChainSdkMode, DidConfig, ParticipantConfig, SdkRole,
     build_centralized_chain_sdk,
 };
-use chain_sdk::{AnchorType, ChainRole, ChainSdk, ChainSdkError};
+use chain_sdk::{AnchorType, ChainRole, ChainSdk, ChainSdkError, ServiceIdentityRegistry};
 use serde_json::json;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -220,4 +220,121 @@ async fn resolve_did_ok_and_missing() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn subject_anchor_listing_uses_public_projection() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/anchors"))
+        .and(query_param("subject", "alice@example.com"))
+        .and(query_param("anchor_type", "KeyEncryption"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "anchor_id": "0xabc",
+            "anchor_type": { "kind": "KeyEncryption" },
+            "issuer_did": "did:web:mail.example.com:issuer",
+            "payload_hash": "blake2b:deadbeef",
+            "revoked": false,
+            "created_at": 1000,
+            "valid_until": 0,
+            "subject": { "kind": "Email", "value": "alice@example.com" },
+            "public_payload": { "enc_pub_b64": "AAAA" }
+        }])))
+        .mount(&server)
+        .await;
+
+    let sdk = build_centralized_chain_sdk(&config(&server, 0)).unwrap();
+    let listed = sdk
+        .list_anchors_by_subject("alice@example.com", Some(AnchorType::KeyEncryption))
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].anchor_id, "0xabc");
+    assert_eq!(
+        listed[0].subject,
+        Some(chain_sdk::AnchorSubject::Email("alice@example.com".into()))
+    );
+
+    let error = sdk.list_anchors_by_subject("   ", None).await.unwrap_err();
+    assert!(matches!(error, ChainSdkError::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn attested_anchor_missing_and_service_identity_missing_are_not_found() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/anchors/missing/attested"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/services/missing"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    let sdk = build_centralized_chain_sdk(&config(&server, 0)).unwrap();
+    let error = sdk
+        .get_anchor_attested("missing", "nonce")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::AnchorNotFound(_)));
+
+    let error = sdk.service_identity("missing").await.unwrap_err();
+    assert!(matches!(error, ChainSdkError::ServiceIdentityNotFound(_)));
+}
+
+#[tokio::test]
+async fn attested_anchor_requires_trust_root_and_verifies_when_pinned() {
+    use chain_sdk::keyvault_core::crypto::{
+        ed25519::sign_with_seed, ed25519_dalek::SigningKey, encode_did_key,
+    };
+
+    let server = MockServer::start().await;
+    let seed = [0x44u8; 32];
+    let signer = encode_did_key(&SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+    let nonce = "bm9uY2U";
+    let attested_at = 1_700_000_000u64;
+    let anchor_json = json!({
+        "anchor_id": "a1",
+        "anchor_type": { "kind": "EmailBinding" },
+        "submitter_id": 4,
+        "issuer_did": "did:web:mail.example.com:issuer",
+        "delegated_by_did": null,
+        "payload_hash": "blake2b:deadbeef",
+        "revoked": false,
+        "created_at": 1000,
+        "valid_until": 0
+    })
+    .to_string();
+    let input = format!("AnchorAttestation-v1\n{nonce}\n{attested_at}\n{anchor_json}");
+    let signature = hex::encode(sign_with_seed(&seed, input.as_bytes()));
+    Mock::given(method("GET"))
+        .and(path("/anchors/a1/attested"))
+        .and(query_param("nonce", nonce))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "anchor_json": anchor_json,
+            "proof": {
+                "version": 1,
+                "nonce": nonce,
+                "attested_at": attested_at,
+                "signer": signer.clone(),
+                "signature": signature.clone()
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let pinned = build_centralized_chain_sdk(&{
+        let mut cfg = config(&server, 0);
+        cfg.attestation_trust_root = Some(signer.clone());
+        cfg
+    })
+    .unwrap();
+    let attested = pinned.get_anchor_attested("a1", nonce).await.unwrap();
+    assert!(attested.proof.signature == signature);
+
+    let unpinned = build_centralized_chain_sdk(&config(&server, 0)).unwrap();
+    let error = unpinned.get_anchor_attested("a1", nonce).await.unwrap_err();
+    assert!(matches!(error, ChainSdkError::ConfigError(_)));
 }

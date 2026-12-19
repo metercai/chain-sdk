@@ -127,6 +127,19 @@ async fn issuer_cannot_manage_other_participants() {
 }
 
 #[tokio::test]
+async fn issuer_cannot_revoke_or_renew_another_submitters_anchor() {
+    let sdk = issuer_with_fixture();
+    assert!(matches!(
+        sdk.revoke_anchor("anchor:delegated-1").await,
+        Err(ChainSdkError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        sdk.renew_anchor("anchor:delegated-1", 100).await,
+        Err(ChainSdkError::Unauthorized(_))
+    ));
+}
+
+#[tokio::test]
 async fn issuer_updates_own_domains() {
     let sdk = issuer_with_fixture();
     sdk.update_authorized_domains(4, vec!["mail.example.com".into(), "example.com".into()])

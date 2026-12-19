@@ -46,11 +46,19 @@ pub(crate) trait RoleGate {
     /// [`ChainSdkError::SignerUnavailable`]（S9 / S17）。
     fn ensure_signer(&self) -> Result<(), ChainSdkError> {
         match self.role() {
-            SdkRole::Issuer => Ok(()),
+            SdkRole::Issuer if self.issuer_signing_enabled() => Ok(()),
+            SdkRole::Issuer => Err(ChainSdkError::SignerUnavailable(
+                "issuer_signing capability is disabled".into(),
+            )),
             SdkRole::Verifier => Err(ChainSdkError::SignerUnavailable(
                 "role Verifier has no participant-did signer".into(),
             )),
         }
+    }
+
+    /// 配置是否启用了 issuer signing；未覆盖时按启用处理。
+    fn issuer_signing_enabled(&self) -> bool {
+        true
     }
 }
 

@@ -154,6 +154,33 @@ pub struct AnchorRecord {
     pub service_id: Option<String>,
 }
 
+/// Public, subject-scoped anchor projection returned by chain-owner's list API.
+///
+/// It intentionally omits submitter/delegation/internal service metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorSummary {
+    /// Anchor id.
+    pub anchor_id: String,
+    /// Anchor type.
+    pub anchor_type: AnchorType,
+    /// Semantic issuer/trust-root DID.
+    pub issuer_did: String,
+    /// Anchored payload hash.
+    pub payload_hash: String,
+    /// Whether revoked (public listings normally exclude revoked entries).
+    pub revoked: bool,
+    /// Created-at Unix seconds.
+    pub created_at: u64,
+    /// Validity end Unix seconds (0 = permanent).
+    pub valid_until: u64,
+    /// Typed anchor subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<AnchorSubject>,
+    /// Optional public payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_payload: Option<serde_json::Value>,
+}
+
 /// 链上 DID 记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DidRecord {
@@ -241,7 +268,10 @@ impl AnchorType {
     }
 }
 
-/// 参加方断言签名的用途（域分离标签）。
+/// 参加方断言签名的用途（提示性标签）。
+///
+/// 该值**不进入签名字节**；需要重放隔离的调用方必须在 `payload` 中自行加入
+/// 域分隔。did-sdk 的 `IssuedVc-v1` 等输入已包含域分隔。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AssertionPurpose {
     /// 参与方注册。

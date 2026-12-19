@@ -7,7 +7,7 @@
 use chain_sdk::config::{
     ChainSdkConfig, ChainSdkMode, DidConfig, KeyVaultConfig, ParticipantConfig, SdkRole,
 };
-use chain_sdk::{AssertionPurpose, ChainSdkError, build_chain_sdk};
+use chain_sdk::{AnchorType, AssertionPurpose, ChainSdkError, SdIssueRequest, build_chain_sdk};
 
 fn temp_vc_path() -> std::path::PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -73,10 +73,61 @@ async fn did_web_resolution_rejects_invalid_did() {
     assert!(matches!(error, ChainSdkError::InvalidArgument(_)));
 }
 
+#[tokio::test]
+async fn did_web_resolution_rejects_private_hosts() {
+    let sdk = build_chain_sdk(&config(SdkRole::Verifier)).unwrap();
+    for did in ["did:web:localhost", "did:web:127.0.0.1", "did:web:10.0.0.1"] {
+        let error = sdk.resolve_did_web(did).await.unwrap_err();
+        assert!(matches!(error, ChainSdkError::InvalidArgument(_)));
+    }
+}
+
 #[test]
 fn build_requires_participant_did() {
     let mut config = config(SdkRole::Verifier);
     config.participant.controller_did.clear();
     let error = build_chain_sdk(&config).err().expect("expected error");
     assert!(matches!(error, ChainSdkError::ConfigError(_)));
+}
+
+#[tokio::test]
+async fn issuer_signing_capability_gates_participant_assertions() {
+    let mut cfg = config(SdkRole::Issuer);
+    cfg.capabilities.issuer_signing = false;
+    let sdk = build_chain_sdk(&cfg).unwrap();
+    let error = sdk
+        .sign_participant_assertion(b"payload", AssertionPurpose::VcIssuance)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::SignerUnavailable(_)));
+}
+
+#[tokio::test]
+async fn vc_wallet_capability_gates_service_issuance() {
+    let mut cfg = config(SdkRole::Issuer);
+    cfg.capabilities.vc_wallet = false;
+    let sdk = build_chain_sdk(&cfg).unwrap();
+    let request = SdIssueRequest {
+        credential_type: "IDCardVC".into(),
+        subject_did: "did:key:zHolder".into(),
+        mandatory_claims: Default::default(),
+        disclosable_claims: vec![("name".into(), serde_json::json!("Alice"))],
+        anchor_type: AnchorType::IssuedVc,
+        valid_until: 0,
+        anchor_options: Default::default(),
+        expiration_date: None,
+        credential_status: None,
+    };
+    let error = sdk.clone().issue_sd_credential(request).await.unwrap_err();
+    assert!(matches!(error, ChainSdkError::Unsupported(_)));
+}
+
+#[tokio::test]
+async fn did_resolution_capability_gates_resolvers() {
+    let mut cfg = config(SdkRole::Verifier);
+    cfg.capabilities.did_resolution = false;
+    let sdk = build_chain_sdk(&cfg).unwrap();
+    let did = did_sdk::keyvault_core::crypto::encode_did_key(&[7u8; 32]);
+    let error = sdk.resolve_did_key(&did).unwrap_err();
+    assert!(matches!(error, ChainSdkError::Unsupported(_)));
 }

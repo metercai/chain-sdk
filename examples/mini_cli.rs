@@ -15,9 +15,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chain_sdk::config::{ConfigOverrides, build_key_vault, resolve_config};
-use chain_sdk::did_sdk::SelfIdentityManager;
-use chain_sdk::{AnchorType, SelfIdentityBinding, ServiceDidRole, build_chain_sdk};
+use chain_sdk::config::{ChainSdkConfig, ConfigOverrides, build_key_vault, resolve_config};
+use chain_sdk::did_sdk::FileSelfIdentityStateStore;
+use chain_sdk::{
+    AnchorType, LocalServiceIdentity, SelfIdentityBinding, ServiceDidRole, build_chain_sdk,
+};
 use did_sdk::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
@@ -109,6 +111,32 @@ fn sdk() -> Result<std::sync::Arc<dyn chain_sdk::ChainSdk>, String> {
     build_chain_sdk(&config).map_err(|error| error.to_string())
 }
 
+fn identity_state_path(config: &ChainSdkConfig, namespace: &str) -> std::path::PathBuf {
+    let base = config
+        .key_vault
+        .path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    base.join(format!("{namespace}.self-identity.json"))
+}
+
+async fn open_local_identity(
+    config: &ChainSdkConfig,
+    vault: Arc<dyn KeyVault>,
+) -> Result<LocalServiceIdentity, String> {
+    LocalServiceIdentity::open(
+        vault,
+        Arc::new(FileSelfIdentityStateStore::new(identity_state_path(
+            config, "service",
+        ))),
+        Arc::new(FileSelfIdentityStateStore::new(identity_state_path(
+            config, "issuer",
+        ))),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
 async fn init_keys() -> Result<(), String> {
     let config = resolve_config(ConfigOverrides {
         role: Some("issuer".into()),
@@ -120,7 +148,7 @@ async fn init_keys() -> Result<(), String> {
         return Err("init-keys requires key_vault.scheme = \"file-keystore\"".into());
     }
     let vault = build_key_vault(&config).map_err(|error| error.to_string())?;
-    let identity_manager = SelfIdentityManager::new(vault.clone(), KeyNamespace::ServiceDid, None);
+    let identity_manager = open_local_identity(&config, vault.clone()).await?;
     let chain_key = vault
         .generate(KeyNamespace::ChainAccount, KeyAlgorithm::Sr25519)
         .await
@@ -130,7 +158,7 @@ async fn init_keys() -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
     let service = identity_manager
-        .generate(Some("m3-gateway-service"))
+        .generate_service_did(Some("m3-gateway-service"))
         .await
         .map_err(|error| error.to_string())?;
 
@@ -167,9 +195,15 @@ async fn bootstrap_service(
         .strip_prefix("chain-account/")
         .ok_or_else(|| "operator key must be chain-account/<SS58>".to_string())?
         .to_string();
-    let manager = SelfIdentityManager::new(vault.clone(), KeyNamespace::ServiceDid, None);
+    let manager = open_local_identity(&config, vault.clone()).await?;
+    manager
+        .adopt_existing_keys()
+        .await
+        .map_err(|error| error.to_string())?;
     let service = manager
-        .list()
+        .list_service_dids()
+        .await
+        .map_err(|error| error.to_string())?
         .into_iter()
         .find(|identity| identity.state == chain_sdk::did_sdk::SelfIdentityState::Active)
         .ok_or_else(|| "no service-did key in the vault; run init-keys first".to_string())?;

@@ -9,10 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use did_sdk::keyvault_core::KeyNamespace;
+use did_sdk::keyvault_core::KeyVault;
 use did_sdk::keyvault_core::crypto::{sr25519, ss58_to_account_id};
 use did_sdk::{
     SelfIdentity as DidSelfIdentity, SelfIdentityBindingProvider, SelfIdentityBindingVerification,
-    SelfIdentityBindingView, SelfIdentityManager,
+    SelfIdentityBindingView, SelfIdentityManager, SelfIdentityStateStore,
 };
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +84,16 @@ pub struct ServiceDidBinding {
     pub valid_from: u64,
     /// Validity end (Unix seconds; None = no expiry).
     pub valid_until: Option<u64>,
+}
+
+impl ServiceDidBinding {
+    /// Check the binding's validity window at `now` (Unix seconds).
+    pub fn is_valid_at(&self, now: u64) -> bool {
+        now >= self.valid_from
+            && self
+                .valid_until
+                .is_none_or(|until| until == 0 || now <= until)
+    }
 }
 
 /// Service identity record.
@@ -167,6 +178,33 @@ impl SelfIdentityBinding {
 
     /// Verify the SS58 Sr25519 signature over the canonical preimage.
     pub fn verify_signature(&self) -> Result<(), ChainSdkError> {
+        let fields = [
+            self.binding_id.as_str(),
+            self.service_id.as_str(),
+            self.subject_did.as_str(),
+            self.subject_kind.as_str(),
+            self.scope_kind.as_str(),
+            self.scope_id.as_str(),
+            self.authority_kind.as_str(),
+            self.authority.as_str(),
+        ];
+        if fields
+            .iter()
+            .any(|field| field.contains('\n') || field.contains('\r'))
+        {
+            return Err(ChainSdkError::ServiceIdentityBindingInvalid(
+                "credential fields must not contain line breaks".into(),
+            ));
+        }
+        if self.roles.is_empty()
+            || self.roles.iter().any(|role| {
+                role.is_empty() || role.contains(',') || role.contains('\n') || role.contains('\r')
+            })
+        {
+            return Err(ChainSdkError::ServiceIdentityBindingInvalid(
+                "roles must be non-empty and must not contain commas or line breaks".into(),
+            ));
+        }
         if self.version != 1 {
             return Err(ChainSdkError::ServiceIdentityBindingInvalid(format!(
                 "unsupported credential version {}",
@@ -228,6 +266,122 @@ pub trait ServiceIdentityRegistry: Send + Sync {
     ) -> Result<ServiceBindingVerification, ChainSdkError>;
 }
 
+/// Registry-free local ServiceDID/IssuerDID lifecycle helper.
+///
+/// This is the service bootstrap facade for hosts such as AIMail's gateway.
+/// It owns persistence through host-supplied state stores and never imports
+/// vault keys implicitly; call [`LocalServiceIdentity::adopt_existing_keys`]
+/// explicitly when adopting a pre-existing KeyVault namespace.
+pub struct LocalServiceIdentity {
+    service_dids: Arc<SelfIdentityManager>,
+    issuer_dids: Arc<SelfIdentityManager>,
+}
+
+impl LocalServiceIdentity {
+    /// Open both did-sdk self-identity managers over a shared host KeyVault.
+    pub async fn open(
+        vault: Arc<dyn KeyVault>,
+        service_state: Arc<dyn SelfIdentityStateStore>,
+        issuer_state: Arc<dyn SelfIdentityStateStore>,
+    ) -> Result<Self, ChainSdkError> {
+        let service_dids = SelfIdentityManager::open(
+            Arc::clone(&vault),
+            KeyNamespace::ServiceDid,
+            None,
+            service_state,
+        )
+        .await
+        .map_err(crate::did_adapter::map_did_err)?;
+        let issuer_dids =
+            SelfIdentityManager::open(vault, KeyNamespace::IssuerDid, None, issuer_state)
+                .await
+                .map_err(crate::did_adapter::map_did_err)?;
+        Ok(Self {
+            service_dids: Arc::new(service_dids),
+            issuer_dids: Arc::new(issuer_dids),
+        })
+    }
+
+    /// Explicitly adopt keys already present in the two vault namespaces.
+    pub async fn adopt_existing_keys(
+        &self,
+    ) -> Result<(Vec<DidSelfIdentity>, Vec<DidSelfIdentity>), ChainSdkError> {
+        let service = self
+            .service_dids
+            .import_existing_keys()
+            .await
+            .map_err(crate::did_adapter::map_did_err)?;
+        let issuer = self
+            .issuer_dids
+            .import_existing_keys()
+            .await
+            .map_err(crate::did_adapter::map_did_err)?;
+        Ok((service, issuer))
+    }
+
+    /// List all managed ServiceDID identities.
+    pub async fn list_service_dids(&self) -> Result<Vec<DidSelfIdentity>, ChainSdkError> {
+        self.service_dids
+            .list()
+            .await
+            .map_err(crate::did_adapter::map_did_err)
+    }
+
+    /// List all managed IssuerDID identities.
+    pub async fn list_issuer_dids(&self) -> Result<Vec<DidSelfIdentity>, ChainSdkError> {
+        self.issuer_dids
+            .list()
+            .await
+            .map_err(crate::did_adapter::map_did_err)
+    }
+
+    /// Find an active managed ServiceDID by configured KeyId.
+    pub async fn find_active_service_did(
+        &self,
+        key_id: &str,
+    ) -> Result<Option<DidSelfIdentity>, ChainSdkError> {
+        Ok(self
+            .list_service_dids()
+            .await?
+            .into_iter()
+            .find(|identity| {
+                identity.state == did_sdk::SelfIdentityState::Active && identity.key_id.0 == key_id
+            }))
+    }
+
+    /// Find an active managed IssuerDID by configured KeyId.
+    pub async fn find_active_issuer_did(
+        &self,
+        key_id: &str,
+    ) -> Result<Option<DidSelfIdentity>, ChainSdkError> {
+        Ok(self.list_issuer_dids().await?.into_iter().find(|identity| {
+            identity.state == did_sdk::SelfIdentityState::Active && identity.key_id.0 == key_id
+        }))
+    }
+
+    /// Generate and persist a ServiceDID.
+    pub async fn generate_service_did(
+        &self,
+        label: Option<&str>,
+    ) -> Result<DidSelfIdentity, ChainSdkError> {
+        self.service_dids
+            .generate(label)
+            .await
+            .map_err(crate::did_adapter::map_did_err)
+    }
+
+    /// Generate and persist an IssuerDID.
+    pub async fn generate_issuer_did(
+        &self,
+        label: Option<&str>,
+    ) -> Result<DidSelfIdentity, ChainSdkError> {
+        self.issuer_dids
+            .generate(label)
+            .await
+            .map_err(crate::did_adapter::map_did_err)
+    }
+}
+
 /// Service identity runtime manager.
 ///
 /// Governance writes are performed by chain-owner-sdk's `ServiceRegistryAdmin`; this type only
@@ -244,14 +398,22 @@ impl ServiceIdentityManager {
         service_dids: Arc<SelfIdentityManager>,
         issuer_dids: Arc<SelfIdentityManager>,
         registry: Arc<dyn ServiceIdentityRegistry>,
-    ) -> Self {
-        debug_assert_eq!(service_dids.namespace(), KeyNamespace::ServiceDid);
-        debug_assert_eq!(issuer_dids.namespace(), KeyNamespace::IssuerDid);
-        Self {
+    ) -> Result<Self, ChainSdkError> {
+        if service_dids.namespace() != KeyNamespace::ServiceDid {
+            return Err(ChainSdkError::ConfigError(
+                "ServiceIdentityManager requires a ServiceDid self-identity manager".into(),
+            ));
+        }
+        if issuer_dids.namespace() != KeyNamespace::IssuerDid {
+            return Err(ChainSdkError::ConfigError(
+                "ServiceIdentityManager requires an IssuerDid self-identity manager".into(),
+            ));
+        }
+        Ok(Self {
             service_dids,
             issuer_dids,
             registry,
-        }
+        })
     }
 
     /// Read a service identity record.
@@ -268,11 +430,17 @@ impl ServiceIdentityManager {
         service_id: &str,
     ) -> Result<Vec<ServiceDidBinding>, ChainSdkError> {
         let identity = self.registry.service_identity(service_id).await?;
+        if identity.state != ServiceIdentityState::Active {
+            return Ok(Vec::new());
+        }
+        let now = now_unix();
         Ok(identity
             .service_dids
             .into_iter()
             .filter(|binding| {
-                binding.role == ServiceDidRole::Service && binding.state == ServiceDidState::Active
+                binding.role == ServiceDidRole::Service
+                    && binding.state == ServiceDidState::Active
+                    && binding.is_valid_at(now)
             })
             .collect())
     }
@@ -283,9 +451,13 @@ impl ServiceIdentityManager {
         service_id: &str,
     ) -> Result<Option<ServiceDidBinding>, ChainSdkError> {
         let identity = self.registry.service_identity(service_id).await?;
+        if identity.state != ServiceIdentityState::Active {
+            return Ok(None);
+        }
+        let now = now_unix();
         Ok(identity
             .issuer_did
-            .filter(|binding| binding.state == ServiceDidState::Active))
+            .filter(|binding| binding.state == ServiceDidState::Active && binding.is_valid_at(now)))
     }
 
     /// Verify a JSON credential and the registry's authority/revocation state.
@@ -344,13 +516,20 @@ impl SelfIdentityBindingProvider for ServiceIdentityManager {
             .service_identity(self_id)
             .await
             .map_err(map_to_did_error)?;
+        if identity.state != ServiceIdentityState::Active {
+            return Ok(Vec::new());
+        }
+        let now = now_unix();
         let mut bindings: Vec<SelfIdentityBindingView> = identity
             .service_dids
             .into_iter()
+            .filter(|binding| binding.state == ServiceDidState::Active && binding.is_valid_at(now))
             .map(to_binding_view)
             .collect();
         if let Some(issuer) = identity.issuer_did {
-            bindings.push(to_binding_view(issuer));
+            if issuer.state == ServiceDidState::Active && issuer.is_valid_at(now) {
+                bindings.push(to_binding_view(issuer));
+            }
         }
         Ok(bindings)
     }

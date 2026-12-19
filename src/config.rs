@@ -46,7 +46,7 @@ impl ChainSdkMode {
             "mock" => Ok(Self::Mock),
             "centralized" => Ok(Self::Centralized),
             other => Err(ChainSdkError::ConfigError(format!(
-                "mode expects mock|centralized|chain, got {other}"
+                "mode expects mock|centralized, got {other}"
             ))),
         }
     }
@@ -183,8 +183,8 @@ pub struct MockConfig {
 /// 按角色装配的能力开关（S17）。
 ///
 /// - `did_resolution`：两角色都需要（默认开启）；
-/// - `vc_wallet`：可选，POC 默认关闭；
-/// - `issuer_signing`：仅 Issuer；Verifier 构造时被强制为 `false`。
+/// - `vc_wallet`：默认开启；显式关闭后服务 VC/SD 路径返回 `Unsupported`；
+/// - `issuer_signing`：默认开启；仅 Issuer 生效，Verifier 构造时强制为 `false`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Capabilities {
@@ -200,8 +200,8 @@ impl Default for Capabilities {
     fn default() -> Self {
         Self {
             did_resolution: true,
-            vc_wallet: false,
-            issuer_signing: false,
+            vc_wallet: true,
+            issuer_signing: true,
         }
     }
 }
@@ -277,7 +277,7 @@ impl Default for ChainSdkConfig {
 }
 
 /// 显式覆盖项：优先级最高，通常来自 CLI 参数或调用方代码。
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Default, Clone, Deserialize)]
 pub struct ConfigOverrides {
     /// `mock` / `centralized` / `chain`。
     pub mode: Option<String>,
@@ -315,6 +315,35 @@ pub struct ConfigOverrides {
     pub did_vc_storage_path: Option<PathBuf>,
     /// Mock 状态持久化路径。
     pub mock_state_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for ConfigOverrides {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ConfigOverrides")
+            .field("mode", &self.mode)
+            .field("role", &self.role)
+            .field("participant_id", &self.participant_id)
+            .field("controller_did", &self.controller_did)
+            .field("key_vault_scheme", &self.key_vault_scheme)
+            .field("key_vault_path", &self.key_vault_path)
+            .field(
+                "key_vault_password",
+                &self.key_vault_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("key_vault_password_file", &self.key_vault_password_file)
+            .field("operator_key_id", &self.operator_key_id)
+            .field("participant_did_key_id", &self.participant_did_key_id)
+            .field("vc_wallet", &self.vc_wallet)
+            .field("issuer_signing", &self.issuer_signing)
+            .field("centralized_endpoint", &self.centralized_endpoint)
+            .field("chain_endpoint", &self.chain_endpoint)
+            .field("require_finalized_node", &self.require_finalized_node)
+            .field("cache_ttl_secs", &self.cache_ttl_secs)
+            .field("did_vc_storage_path", &self.did_vc_storage_path)
+            .field("mock_state_path", &self.mock_state_path)
+            .finish()
+    }
 }
 
 /// 本机配置根目录。

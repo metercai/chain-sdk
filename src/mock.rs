@@ -11,7 +11,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_lock::RwLock;
 use async_trait::async_trait;
@@ -20,9 +20,9 @@ use serde::{Deserialize, Serialize};
 use crate::events::SubscriptionTable;
 use crate::role_gate::RoleGate;
 use crate::{
-    AnchorCreateOptions, AnchorRecord, AnchorType, AssertionPurpose, AttestedAnchor, ChainSdk,
-    ChainSdkError, DidDocument, DidRecord, Ed25519PublicKey, Ed25519Signature, EventData,
-    HealthStatus, ParticipantRecord, SdkCore, SdkRole, Unsubscribe,
+    AnchorCreateOptions, AnchorRecord, AnchorSubject, AnchorSummary, AnchorType, AssertionPurpose,
+    AttestedAnchor, ChainSdk, ChainSdkError, DidDocument, DidRecord, Ed25519PublicKey,
+    Ed25519Signature, EventData, HealthStatus, ParticipantRecord, SdkCore, SdkRole, Unsubscribe,
 };
 
 /// Mock 后端的进程内状态。
@@ -218,12 +218,19 @@ impl MockChainSdk {
         let bytes = serde_json::to_vec_pretty(&state).map_err(|error| {
             ChainSdkError::ChainUnavailable(format!("serialize mock state: {error}"))
         })?;
-        atomic_write(path, &bytes).map_err(|error| {
-            ChainSdkError::ChainUnavailable(format!(
-                "persist mock state {}: {error}",
-                path.display()
-            ))
-        })
+        let display_path = path.clone();
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || atomic_write(&path, &bytes))
+            .await
+            .map_err(|error| {
+                ChainSdkError::ChainUnavailable(format!("persist mock state worker: {error}"))
+            })?
+            .map_err(|error| {
+                ChainSdkError::ChainUnavailable(format!(
+                    "persist mock state {}: {error}",
+                    display_path.display()
+                ))
+            })
     }
 
     async fn emit_event(
@@ -304,9 +311,6 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
     }
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
     std::fs::rename(&temp, path)?;
     Ok(())
 }
@@ -322,6 +326,10 @@ impl RoleGate for MockChainSdk {
         self.core.role
     }
 
+    fn issuer_signing_enabled(&self) -> bool {
+        self.core.config.capabilities.issuer_signing
+    }
+
     fn self_participant_id(&self) -> u32 {
         self.core.config.participant_id
     }
@@ -331,6 +339,18 @@ impl RoleGate for MockChainSdk {
 impl ChainSdk for MockChainSdk {
     fn participant_did(&self) -> &str {
         &self.core.config.participant.controller_did
+    }
+
+    fn capabilities(&self) -> crate::config::Capabilities {
+        self.core.config.capabilities
+    }
+
+    fn set_request_handler(&self, handler: Arc<dyn did_sdk::RequestHandler>) {
+        self.core.set_request_handler(handler);
+    }
+
+    async fn preflight(&self) -> Result<(), ChainSdkError> {
+        self.core.preflight_keys().await
     }
 
     async fn health_check(&self) -> Result<HealthStatus, ChainSdkError> {
@@ -376,6 +396,57 @@ impl ChainSdk for MockChainSdk {
         Ok(anchors)
     }
 
+    async fn list_anchors_by_subject(
+        &self,
+        subject: &str,
+        anchor_type: Option<AnchorType>,
+    ) -> Result<Vec<AnchorSummary>, ChainSdkError> {
+        let subject = subject.trim();
+        if subject.is_empty() {
+            return Err(ChainSdkError::InvalidArgument(
+                "subject is required for anchor listing".into(),
+            ));
+        }
+        self.check_failure("list_anchors_by_subject").await?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let state = self.state.read().await;
+        let mut anchors: Vec<AnchorSummary> = state
+            .anchors
+            .values()
+            .filter(|anchor| {
+                !anchor.revoked && (anchor.valid_until == 0 || anchor.valid_until > now)
+            })
+            .filter(|anchor| {
+                anchor_type
+                    .as_ref()
+                    .is_none_or(|expected| &anchor.anchor_type == expected)
+            })
+            .filter(|anchor| {
+                anchor.subject.as_ref().is_some_and(|value| match value {
+                    AnchorSubject::Email(email) | AnchorSubject::Domain(email) => {
+                        email.eq_ignore_ascii_case(subject)
+                    }
+                })
+            })
+            .map(|anchor| AnchorSummary {
+                anchor_id: anchor.anchor_id.clone(),
+                anchor_type: anchor.anchor_type.clone(),
+                issuer_did: anchor.issuer_did.clone(),
+                payload_hash: anchor.payload_hash.clone(),
+                revoked: anchor.revoked,
+                created_at: anchor.created_at,
+                valid_until: anchor.valid_until,
+                subject: anchor.subject.clone(),
+                public_payload: anchor.public_payload.clone(),
+            })
+            .collect();
+        anchors.sort_by(|left, right| left.anchor_id.cmp(&right.anchor_id));
+        Ok(anchors)
+    }
+
     async fn get_participant(
         &self,
         participant_id: u32,
@@ -411,11 +482,13 @@ impl ChainSdk for MockChainSdk {
     }
 
     async fn resolve_did(&self, did: &str) -> Result<Option<DidRecord>, ChainSdkError> {
+        self.core.require_did_resolution()?;
         self.check_failure("resolve_did").await?;
         Ok(self.state.read().await.dids.get(did).cloned())
     }
 
     fn resolve_did_key(&self, did: &str) -> Result<Ed25519PublicKey, ChainSdkError> {
+        self.core.require_did_resolution()?;
         let port = self
             .core
             .did
@@ -425,6 +498,7 @@ impl ChainSdk for MockChainSdk {
     }
 
     async fn resolve_did_web(&self, did: &str) -> Result<DidDocument, ChainSdkError> {
+        self.core.require_did_resolution()?;
         self.check_failure("resolve_did_web").await?;
         let port = self
             .core
@@ -519,12 +593,23 @@ impl ChainSdk for MockChainSdk {
 
         {
             let mut state = self.state.write().await;
+            let is_root = state
+                .participants
+                .get(&self.self_participant_id())
+                .is_some_and(|participant| {
+                    participant.chain_role == crate::types::ChainRole::ChainOwner
+                });
             let anchor = state
                 .anchors
                 .get_mut(anchor_id)
                 .ok_or_else(|| ChainSdkError::AnchorNotFound(anchor_id.to_string()))?;
             if anchor.revoked {
                 return Err(ChainSdkError::AnchorRevoked(anchor_id.to_string()));
+            }
+            if anchor.submitter_id != self.self_participant_id() && !is_root {
+                return Err(ChainSdkError::Unauthorized(format!(
+                    "only anchor submitter or ChainOwner can revoke {anchor_id}"
+                )));
             }
             anchor.revoked = true;
         }
@@ -550,12 +635,23 @@ impl ChainSdk for MockChainSdk {
 
         {
             let mut state = self.state.write().await;
+            let is_root = state
+                .participants
+                .get(&self.self_participant_id())
+                .is_some_and(|participant| {
+                    participant.chain_role == crate::types::ChainRole::ChainOwner
+                });
             let anchor = state
                 .anchors
                 .get_mut(anchor_id)
                 .ok_or_else(|| ChainSdkError::AnchorNotFound(anchor_id.to_string()))?;
             if anchor.revoked {
                 return Err(ChainSdkError::AnchorRevoked(anchor_id.to_string()));
+            }
+            if anchor.submitter_id != self.self_participant_id() && !is_root {
+                return Err(ChainSdkError::Unauthorized(format!(
+                    "only anchor submitter or ChainOwner can renew {anchor_id}"
+                )));
             }
             if anchor.valid_until == 0 {
                 return Err(ChainSdkError::AnchorPermanent(anchor_id.to_string()));

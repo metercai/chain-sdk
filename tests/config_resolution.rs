@@ -12,6 +12,17 @@ use chain_sdk::ChainSdkError;
 use chain_sdk::build_chain_sdk;
 use chain_sdk::config::{ChainSdkConfig, ChainSdkMode, ConfigOverrides, SdkRole, resolve_config};
 
+#[test]
+fn debug_overrides_redacts_plaintext_password() {
+    let overrides = ConfigOverrides {
+        key_vault_password: Some("super-secret-password".into()),
+        ..Default::default()
+    };
+    let rendered = format!("{overrides:?}");
+    assert!(!rendered.contains("super-secret-password"));
+    assert!(rendered.contains("redacted"));
+}
+
 /// 需要在每个用例中清理的环境变量（避免宿主机环境影响断言）。
 const CLEARED: &[&str] = &[
     "CHAIN_SDK_MODE",
