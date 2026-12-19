@@ -333,9 +333,20 @@ async fn participant_update_paths() {
     sdk.update_authorized_domains(4, vec!["example.com".into()])
         .await
         .unwrap();
-    sdk.update_controller_did(4, "did:web:new.example.com")
+    sdk.update_controller_did(4, "did:web:new.example.com", b"proof")
         .await
         .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let controller_request = requests
+        .iter()
+        .find(|request| request.url.path() == "/participants/4/controller-did")
+        .expect("controller-did request");
+    let body: Value = serde_json::from_slice(&controller_request.body).unwrap();
+    assert_eq!(
+        body["new_did_signature"],
+        serde_json::json!(hex::encode(b"proof"))
+    );
 
     server.verify().await;
 }
@@ -351,7 +362,7 @@ async fn issuer_cannot_update_others() {
         Err(ChainSdkError::Unauthorized(_))
     ));
     assert!(matches!(
-        sdk.update_controller_did(999, "did:web:evil.example.com")
+        sdk.update_controller_did(999, "did:web:evil.example.com", b"proof")
             .await,
         Err(ChainSdkError::Unauthorized(_))
     ));

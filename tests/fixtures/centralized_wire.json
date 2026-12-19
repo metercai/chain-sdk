@@ -1,7 +1,7 @@
 {
-  "description": "Centralized write-signature vectors. Test-only key; do not reuse.",
-  "public_key_hex": "3a40a9316ca363dc33cc5280718ed9295f005ee6931aa14c259f7bbcdca63939",
-  "signer": "chain-account/5DP5qqMLMCEHe6khtV6ZtStMpfBxjNen2CvQ2w8JjNyhcvHF",
+  "description": "Centralized write-signature v2 vectors. Test-only key; do not reuse.",
+  "public_key_hex": "8ec07f59e2ef8dd3c811c8be65c768b119808ceac06b437c465a90f1fa5a2820",
+  "signer": "chain-account/5FHsqhdPxZhhEj6ChtWSKxC35CBcgcE1HTLCpkHUkGxTCBxM",
   "vectors": [
     {
       "body": {
@@ -12,27 +12,40 @@
         "valid_until": 0
       },
       "canonical": "{\"anchor_type\":{\"kind\":\"EmailBinding\"},\"payload_hash\":\"blake2b:deadbeef\",\"valid_until\":0}",
+      "method": "POST",
+      "nonce": "00000000000000000000000000000001",
       "op": "create_anchor",
-      "payload": "create_anchor\n{\"anchor_type\":{\"kind\":\"EmailBinding\"},\"payload_hash\":\"blake2b:deadbeef\",\"valid_until\":0}",
-      "signature_hex": "6261ef234889a60c10007da6b38695504a25728cf63dc38382cd3eb378231d65285822799c81e33e16314a8a0d9a2e4259ac1725d6003b4f0c8e54cadc889380"
+      "path_and_query": "/anchors",
+      "payload": "ChainOwnerRequest-v2\nPOST\n/anchors\ncreate_anchor\n1700000000\n00000000000000000000000000000001\n{\"anchor_type\":{\"kind\":\"EmailBinding\"},\"payload_hash\":\"blake2b:deadbeef\",\"valid_until\":0}",
+      "signature_hex": "268c952f79db93ec1d0f89c8b33621cac93fdcaa100a81345714db51b943a832d389ef5466ff1f838d008f7624756f9ab8604165bc72321c64e27763a512b48e",
+      "timestamp": 1700000000
     },
     {
       "body": {
         "valid_until": 1893456000
       },
       "canonical": "{\"valid_until\":1893456000}",
+      "method": "POST",
+      "nonce": "00000000000000000000000000000002",
       "op": "renew_anchor",
-      "payload": "renew_anchor\n{\"valid_until\":1893456000}",
-      "signature_hex": "9c67d32fa0c07ff14624144cb01aad91d13a0e824bfeeef677d0926ad4a7e06a964541a8fc6fa9d1c672208ee2b2e061b61d7b2ec75989ff7ad8b051585be883"
+      "path_and_query": "/anchors/a1/renew",
+      "payload": "ChainOwnerRequest-v2\nPOST\n/anchors/a1/renew\nrenew_anchor\n1700000000\n00000000000000000000000000000002\n{\"valid_until\":1893456000}",
+      "signature_hex": "98d852819f98df5a510489015d3f50d99f30f1114d2f4ec53831dbe9f273ab1450f21ba862714d83eddd952e2b363f5cfbf2046ca2a5178dce1a15d8d6c70a80",
+      "timestamp": 1700000000
     },
     {
       "body": {
-        "controller_did": "did:web:new.example.com"
+        "controller_did": "did:web:new.example.com",
+        "new_did_signature": "70726f6f66"
       },
-      "canonical": "{\"controller_did\":\"did:web:new.example.com\"}",
+      "canonical": "{\"controller_did\":\"did:web:new.example.com\",\"new_did_signature\":\"70726f6f66\"}",
+      "method": "POST",
+      "nonce": "00000000000000000000000000000003",
       "op": "update_controller_did",
-      "payload": "update_controller_did\n{\"controller_did\":\"did:web:new.example.com\"}",
-      "signature_hex": "d490ab057a691673d652cce103be0c0e70ccc729111d2c89f97b7964a3e4ca0466e641d6176b56526401a74964444b05dfc5a1e0f7dad4c0492985c7e7cc9489"
+      "path_and_query": "/participants/4/controller-did",
+      "payload": "ChainOwnerRequest-v2\nPOST\n/participants/4/controller-did\nupdate_controller_did\n1700000000\n00000000000000000000000000000003\n{\"controller_did\":\"did:web:new.example.com\",\"new_did_signature\":\"70726f6f66\"}",
+      "signature_hex": "2e8e90785d6733a4e3d2b0191b14ad76a703c312a9350db4a9f84c5dc6718b10114c278fbb1d44f43895b5164274a80bc079198b36efe534224942bd1ebd1287",
+      "timestamp": 1700000000
     }
   ]
 }

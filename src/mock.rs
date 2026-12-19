@@ -729,9 +729,15 @@ impl ChainSdk for MockChainSdk {
         &self,
         participant_id: u32,
         new_controller_did: &str,
+        new_did_signature: &[u8],
     ) -> Result<(), ChainSdkError> {
         self.ensure_self(participant_id)?;
         self.check_failure("update_controller_did").await?;
+        if new_did_signature.is_empty() {
+            return Err(ChainSdkError::InvalidArgument(
+                "new_did_signature is required".into(),
+            ));
+        }
         if new_controller_did.trim().is_empty() {
             return Err(ChainSdkError::InvalidArgument(
                 "new controller_did must not be empty".into(),

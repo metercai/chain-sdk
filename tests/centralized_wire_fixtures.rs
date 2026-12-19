@@ -1,4 +1,4 @@
-//! CS-06: reproducible Centralized write-signature vectors.
+//! CS-06: reproducible Centralized write-signature v2 vectors.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -26,9 +26,22 @@ fn wire_vectors_are_canonical_and_signed() {
         let body = &vector["body"];
         let canonical = String::from_utf8(chain_sdk::canonical_json(body).unwrap()).unwrap();
         assert_eq!(canonical, vector["canonical"].as_str().unwrap(), "{op}");
+        let method = vector["method"].as_str().unwrap();
+        let path = vector["path_and_query"].as_str().unwrap();
+        let timestamp = vector["timestamp"].as_u64().unwrap();
+        let nonce = vector["nonce"].as_str().unwrap();
+        assert!(chain_sdk::request_auth::is_valid_request_nonce(nonce));
+        let payload = chain_sdk::request_auth::request_signing_input(
+            method,
+            path,
+            op,
+            timestamp,
+            nonce,
+            canonical.as_bytes(),
+        );
         assert_eq!(
+            String::from_utf8(payload).unwrap(),
             vector["payload"].as_str().unwrap(),
-            format!("{op}\n{canonical}"),
             "{op}"
         );
 

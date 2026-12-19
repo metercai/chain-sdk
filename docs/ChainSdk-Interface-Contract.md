@@ -2,7 +2,7 @@
 
 | Item | Value |
 |---|---|
-| Package | `chain-sdk` `0.4.0-rc.6` |
+| Package | `chain-sdk` `0.4.0-rc.7` |
 | Base | single `did-sdk` `0.5.0-rc.2` |
 | Nature | server-side Rust library (`ChainSdk` contract over Mock/Centralized backends) |
 | Backends | `Mock`, `Centralized`; the `Chain` backend is not implemented |
@@ -161,6 +161,7 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
         &self,
         participant_id: u32,
         new_controller_did: &str,
+        new_did_signature: &[u8],
     ) -> Result<(), ChainSdkError>;
 
     async fn sign_participant_assertion(
@@ -183,7 +184,7 @@ Semantics:
 
 - `participant_did()` returns the local controller DID and is the issuer DID for issued VCs. A successful local `update_controller_did` updates it for later operations; a change made outside the instance requires a rebuild/restart.
 - `valid_until == 0` means permanent. Replacing a permanent anchor returns `AnchorPermanent`; revoking an already revoked anchor returns `AnchorRevoked`. `create_anchor` is `create_anchor_with_options(..., AnchorCreateOptions::default())`.
-- `update_authorized_domains` and `update_controller_did` may address only the instance's own `participant_id`; otherwise `Unauthorized`. Other participant-record administration is outside this API.
+- `update_authorized_domains` and `update_controller_did` may address only the instance's own `participant_id`; otherwise `Unauthorized`. Other participant-record administration is outside this API. `update_controller_did` requires the new-controller governance proof envelope in `new_did_signature`; it is sent as lowercase hex alongside `controller_did`. The Centralized service verifies the proof and its did:key/did:web controller binding. The Mock backend requires a non-empty value but does not implement chain-owner governance proof verification.
 - `subscribe_event` is synchronous and `Unsubscribe` is `FnOnce`. The `"*"` event name subscribes to all events. Implementations never hold the callback table lock across an `await`. A panicking subscriber is caught and does not block other subscribers.
 - `set_request_handler` installs the host policy that did-sdk calls for confirmation. chain-sdk wraps that handler so every callback is bounded by a 30-second timeout. There is no default handler; a confirmation-required operation without one fails closed with `ConfirmationUnavailable`.
 - `preflight` fails with `ConfigError` when `mode = centralized`, `vc_wallet` is enabled, and `attestation_trust_root` is absent. For an `Issuer` it then loads both configured keys; for a `Verifier` it loads no keys and otherwise returns `Ok`.

@@ -138,7 +138,7 @@ async fn business_types_do_not_affect_authorization() {
     sdk.update_authorized_domains(4, vec!["example.com".into()])
         .await
         .unwrap();
-    sdk.update_controller_did(4, "did:web:renamed.example.com")
+    sdk.update_controller_did(4, "did:web:renamed.example.com", b"proof")
         .await
         .unwrap();
 
@@ -156,7 +156,7 @@ async fn business_types_do_not_affect_authorization() {
 #[tokio::test]
 async fn controller_did_rotation_preserves_operator_binding() {
     let sdk = build_mock_chain_sdk_with_state(&issuer_config(), fixture_state()).unwrap();
-    sdk.update_controller_did(4, "did:web:rotated.example.com")
+    sdk.update_controller_did(4, "did:web:rotated.example.com", b"proof")
         .await
         .unwrap();
 

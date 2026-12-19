@@ -826,6 +826,7 @@ impl ChainSdk for CentralizedChainSdk {
         &self,
         participant_id: u32,
         new_controller_did: &str,
+        new_did_signature: &[u8],
     ) -> Result<(), ChainSdkError> {
         self.ensure_self(participant_id)?;
         let response = self
@@ -836,7 +837,10 @@ impl ChainSdk for CentralizedChainSdk {
                     &participant_id.to_string(),
                     "controller-did",
                 ],
-                &serde_json::json!({ "controller_did": new_controller_did }),
+                &serde_json::json!({
+                    "controller_did": new_controller_did,
+                    "new_did_signature": hex::encode(new_did_signature),
+                }),
             )
             .await?;
         ensure_success(

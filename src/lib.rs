@@ -379,10 +379,16 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
     ) -> Result<(), ChainSdkError>;
 
     /// 更新自身参与方的 `controller_did`；修改他人返回 `Unauthorized`。
+    ///
+    /// `new_did_signature` is the chain-owner governance proof envelope from the
+    /// new controller; the authoritative service verifies it. The Mock backend
+    /// requires a non-empty proof but does not implement chain-owner governance
+    /// proof verification.
     async fn update_controller_did(
         &self,
         participant_id: u32,
         new_controller_did: &str,
+        new_did_signature: &[u8],
     ) -> Result<(), ChainSdkError>;
 
     // ===== 参与方断言签名（仅 Issuer；S9 / S17） =====

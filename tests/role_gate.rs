@@ -90,7 +90,7 @@ async fn verifier_cannot_write_any_backend() {
         Err(ChainSdkError::Unauthorized(_))
     ));
     assert!(matches!(
-        sdk.update_controller_did(4, "did:web:evil.example.com")
+        sdk.update_controller_did(4, "did:web:evil.example.com", b"proof")
             .await,
         Err(ChainSdkError::Unauthorized(_))
     ));
@@ -120,7 +120,7 @@ async fn issuer_cannot_manage_other_participants() {
         Err(ChainSdkError::Unauthorized(_))
     ));
     assert!(matches!(
-        sdk.update_controller_did(999, "did:web:evil.example.com")
+        sdk.update_controller_did(999, "did:web:evil.example.com", b"proof")
             .await,
         Err(ChainSdkError::Unauthorized(_))
     ));
@@ -156,7 +156,7 @@ async fn issuer_updates_own_domains() {
 #[tokio::test]
 async fn issuer_updates_own_controller_did_and_index() {
     let sdk = issuer_with_fixture();
-    sdk.update_controller_did(4, "did:web:new.example.com")
+    sdk.update_controller_did(4, "did:web:new.example.com", b"proof")
         .await
         .unwrap();
 
@@ -185,7 +185,7 @@ async fn issuer_updates_own_controller_did_and_index() {
 
     // 不能抢占其他参与方的 DID。
     let error = sdk
-        .update_controller_did(4, "did:web:proxy.example.com")
+        .update_controller_did(4, "did:web:proxy.example.com", b"proof")
         .await
         .unwrap_err();
     assert!(matches!(error, ChainSdkError::InvalidArgument(_)));
