@@ -373,3 +373,17 @@ async fn missing_handler_fails_closed_and_revokes_the_created_anchor() {
         .expect("created anchor is recorded for compensation");
     assert!(created.revoked);
 }
+
+#[tokio::test]
+async fn reserved_mandatory_claims_are_rejected_before_signing() {
+    let (_dir, sdk) = issuer_sdk().await;
+    let mut request = id_card_request("did:key:zHolder");
+    request
+        .mandatory_claims
+        .insert("_sd".into(), serde_json::json!([]));
+    let error = sdk.clone().issue_sd_credential(request).await.unwrap_err();
+    assert!(matches!(
+        error,
+        chain_sdk::ChainSdkError::InvalidArgument(_)
+    ));
+}

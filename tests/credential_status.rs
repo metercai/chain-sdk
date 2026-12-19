@@ -92,6 +92,14 @@ async fn credential_status_resolves_active_revoked_and_missing_fact_anchors() {
         .unwrap(),
         Some(CredentialStatus::Unknown)
     );
+    let oversized_entries = (0..9)
+        .map(|index| json!({"anchorId": format!("anchor:{index}")}))
+        .collect::<Vec<_>>();
+    let oversized = credential(Some(serde_json::Value::Array(oversized_entries)));
+    assert_eq!(
+        sdk.check_credential_status(&oversized).await.unwrap(),
+        Some(CredentialStatus::Unknown)
+    );
 
     sdk.revoke_anchor(&fact_anchor).await.unwrap();
     assert_eq!(

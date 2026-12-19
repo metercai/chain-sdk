@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 
 use chain_sdk::ChainSdkError;
 use chain_sdk::build_chain_sdk;
-use chain_sdk::config::{ChainSdkConfig, ChainSdkMode, ConfigOverrides, SdkRole, resolve_config};
+use chain_sdk::config::{
+    ChainSdkConfig, ChainSdkMode, ConfigOverrides, SdkRole, build_centralized_chain_sdk,
+    resolve_config,
+};
 
 #[test]
 fn debug_overrides_redacts_plaintext_password() {
@@ -21,6 +24,51 @@ fn debug_overrides_redacts_plaintext_password() {
     let rendered = format!("{overrides:?}");
     assert!(!rendered.contains("super-secret-password"));
     assert!(rendered.contains("redacted"));
+}
+
+#[test]
+fn centralized_endpoint_requires_tls_unless_loopback() {
+    let mut config = ChainSdkConfig {
+        mode: ChainSdkMode::Centralized,
+        role: SdkRole::Verifier,
+        participant: chain_sdk::config::ParticipantConfig {
+            controller_did: "did:web:verifier.example.com".into(),
+        },
+        centralized_endpoint: "http://chain-owner.internal:8080".into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        build_chain_sdk(&config),
+        Err(ChainSdkError::ConfigError(_))
+    ));
+    config.centralized_endpoint = "http://127.0.0.1:8080".into();
+    assert!(build_chain_sdk(&config).is_ok());
+}
+
+#[test]
+fn invalid_attestation_trust_root_is_rejected_at_build() {
+    let mut config = ChainSdkConfig::default();
+    config.participant.controller_did = "did:web:test.example.com".into();
+    config.attestation_trust_root = Some("did:key:not-a-valid-key".into());
+    assert!(matches!(
+        build_chain_sdk(&config),
+        Err(ChainSdkError::ConfigError(_))
+    ));
+}
+
+#[test]
+fn concrete_centralized_factory_requires_centralized_mode() {
+    let config = ChainSdkConfig {
+        participant: chain_sdk::config::ParticipantConfig {
+            controller_did: "did:web:test.example.com".into(),
+        },
+        centralized_endpoint: "http://127.0.0.1:8080".into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        build_centralized_chain_sdk(&config),
+        Err(ChainSdkError::ConfigError(_))
+    ));
 }
 
 /// 需要在每个用例中清理的环境变量（避免宿主机环境影响断言）。

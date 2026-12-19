@@ -3,6 +3,7 @@
 //! 回调表用 `std::sync::RwLock`（`subscribe_event` 是同步方法）；`emit` 时先把
 //! 匹配的回调克隆到局部 `Vec`，释放锁后再调用，**不跨 `.await` 持锁**。
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -92,7 +93,12 @@ impl SubscriptionTable {
                 .collect()
         };
         for callback in callbacks {
-            callback(event.clone());
+            if catch_unwind(AssertUnwindSafe(|| callback(event.clone()))).is_err() {
+                tracing::error!(
+                    event_name = %event.event_name,
+                    "event subscriber panicked; continuing delivery"
+                );
+            }
         }
     }
 
@@ -161,5 +167,26 @@ mod tests {
         table.emit(&event("A"));
         table.emit(&event("B"));
         assert_eq!(*seen.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn panicking_subscriber_does_not_block_other_callbacks() {
+        let table = Arc::new(SubscriptionTable::new());
+        let _panicker = table.register(
+            "*",
+            Box::new(|_event: EventData| {
+                panic!("subscriber failure");
+            }),
+        );
+        let seen = Arc::new(Mutex::new(0usize));
+        let seen_for_callback = Arc::clone(&seen);
+        let _healthy = table.register(
+            "*",
+            Box::new(move |_event: EventData| {
+                *seen_for_callback.lock().unwrap() += 1;
+            }),
+        );
+        table.emit(&event("AnchorCreated"));
+        assert_eq!(*seen.lock().unwrap(), 1);
     }
 }

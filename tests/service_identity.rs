@@ -85,6 +85,10 @@ fn identity(service_id: &str) -> ServiceIdentity {
 }
 
 async fn signed_binding(service_id: &str) -> SelfIdentityBinding {
+    signed_binding_with_roles(service_id, vec!["service".into()]).await
+}
+
+async fn signed_binding_with_roles(service_id: &str, roles: Vec<String>) -> SelfIdentityBinding {
     let vault = MemoryKeystore::new();
     let key = vault
         .generate(KeyNamespace::ChainAccount, KeyAlgorithm::Sr25519)
@@ -101,7 +105,7 @@ async fn signed_binding(service_id: &str) -> SelfIdentityBinding {
         service_id: service_id.into(),
         subject_did: "did:key:service".into(),
         subject_kind: "service_did".into(),
-        roles: vec!["service".into()],
+        roles,
         scope_kind: "system".into(),
         scope_id: service_id.into(),
         authority_kind: "chain_account".into(),
@@ -140,6 +144,13 @@ async fn credential_signature_and_time_validation() {
     let mut expired = binding;
     expired.valid_until = Some(10);
     assert!(!expired.is_valid_at(11));
+
+    assert!(
+        signed_binding_with_roles("service:base", Vec::new())
+            .await
+            .verify_signature()
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -319,4 +330,30 @@ async fn local_identity_helper_requires_explicit_adoption_and_persists_state() {
             .unwrap()
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn service_manager_factory_wires_the_binding_provider() {
+    let registry = TestRegistry {
+        identity: identity("service:base"),
+    };
+    let vault: Arc<dyn KeyVault> = Arc::new(MemoryKeystore::new());
+    let manager = ServiceIdentityManager::from_vault(
+        vault,
+        Arc::new(MemorySelfIdentityStateStore::new()),
+        Arc::new(MemorySelfIdentityStateStore::new()),
+        Arc::new(registry),
+    )
+    .await
+    .unwrap();
+    let bindings = manager.local_bindings("service:base").await.unwrap();
+    assert!(bindings.iter().any(|binding| binding.role == "service"));
+    assert!(bindings.iter().any(|binding| binding.role == "issuer"));
+    let binding = signed_binding("service:base").await;
+    let bytes = serde_json::to_vec(&binding).unwrap();
+    let verification = manager
+        .local_verify_binding("service:base", "did:key:service", &bytes)
+        .await
+        .unwrap();
+    assert!(verification.valid);
 }

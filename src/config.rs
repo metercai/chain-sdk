@@ -8,6 +8,7 @@
 //! 由内部 `FileConfig` 映射到扁平的 [`ChainSdkConfig`]。完整算法见
 //! `docs/ChainSdk-Interface-Contract.md` §8。
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -247,7 +248,7 @@ pub struct ChainSdkConfig {
     pub cache_ttl_secs: u64,
     /// 续期提醒窗口（秒）。
     pub valid_until_refresh_window_secs: u64,
-    /// G8 attestation 信任根（signer did:key）；未配置时不校验。
+    /// G8 attestation 信任根（signer did:key）；verified anchor reads 在未配置时 fail closed。
     pub attestation_trust_root: Option<String>,
     /// 已解析的密钥库密码（不序列化、不打印）。
     #[serde(skip)]
@@ -301,10 +302,14 @@ pub struct ConfigOverrides {
     pub participant_did_key_id: Option<String>,
     /// 是否启用 VC 钱包。
     pub vc_wallet: Option<bool>,
+    /// 是否启用 DID 解析。
+    pub did_resolution: Option<bool>,
     /// 是否启用签发方签名。
     pub issuer_signing: Option<bool>,
     /// 中心化端点。
     pub centralized_endpoint: Option<String>,
+    /// G8 attestation 信任根。
+    pub attestation_trust_root: Option<String>,
     /// 链端点。
     pub chain_endpoint: Option<String>,
     /// 是否要求 finalized。
@@ -335,8 +340,10 @@ impl std::fmt::Debug for ConfigOverrides {
             .field("operator_key_id", &self.operator_key_id)
             .field("participant_did_key_id", &self.participant_did_key_id)
             .field("vc_wallet", &self.vc_wallet)
+            .field("did_resolution", &self.did_resolution)
             .field("issuer_signing", &self.issuer_signing)
             .field("centralized_endpoint", &self.centralized_endpoint)
+            .field("attestation_trust_root", &self.attestation_trust_root)
             .field("chain_endpoint", &self.chain_endpoint)
             .field("require_finalized_node", &self.require_finalized_node)
             .field("cache_ttl_secs", &self.cache_ttl_secs)
@@ -608,6 +615,9 @@ fn apply_env(config: &mut ChainSdkConfig) -> Result<(), ChainSdkError> {
     if let Some(value) = env_bool("CHAIN_SDK_VC_WALLET")? {
         config.capabilities.vc_wallet = value;
     }
+    if let Some(value) = env_bool("CHAIN_SDK_DID_RESOLUTION")? {
+        config.capabilities.did_resolution = value;
+    }
     if let Some(value) = env_bool("CHAIN_SDK_ISSUER_SIGNING")? {
         config.capabilities.issuer_signing = value;
     }
@@ -674,11 +684,17 @@ fn apply_overrides(config: &mut ChainSdkConfig, overrides: ConfigOverrides) {
     if let Some(value) = overrides.vc_wallet {
         config.capabilities.vc_wallet = value;
     }
+    if let Some(value) = overrides.did_resolution {
+        config.capabilities.did_resolution = value;
+    }
     if let Some(value) = overrides.issuer_signing {
         config.capabilities.issuer_signing = value;
     }
     if let Some(value) = overrides.centralized_endpoint {
         config.centralized_endpoint = value;
+    }
+    if let Some(value) = overrides.attestation_trust_root {
+        config.attestation_trust_root = Some(value);
     }
     if let Some(value) = overrides.chain_endpoint {
         config.chain_endpoint = value;
@@ -792,10 +808,44 @@ fn validate_for_resolve(config: &ChainSdkConfig) -> Result<(), ChainSdkError> {
         crate::keys::validate_configured_keys(&config.key_vault.keys)?;
     }
     match config.mode {
-        ChainSdkMode::Centralized if config.centralized_endpoint.trim().is_empty() => Err(
-            ChainSdkError::ConfigError("mode centralized requires centralized_endpoint".into()),
-        ),
+        ChainSdkMode::Centralized => {
+            if config.centralized_endpoint.trim().is_empty() {
+                return Err(ChainSdkError::ConfigError(
+                    "mode centralized requires centralized_endpoint".into(),
+                ));
+            }
+            validate_centralized_endpoint(&config.centralized_endpoint)?;
+            Ok(())
+        }
         _ => Ok(()),
+    }
+}
+
+pub(crate) fn validate_centralized_endpoint(endpoint: &str) -> Result<(), ChainSdkError> {
+    let url = reqwest::Url::parse(endpoint).map_err(|error| {
+        ChainSdkError::ConfigError(format!("invalid centralized_endpoint: {error}"))
+    })?;
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let host = url.host_str().unwrap_or_default();
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            let loopback = host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<IpAddr>()
+                    .is_ok_and(|address| address.is_loopback());
+            if loopback {
+                Ok(())
+            } else {
+                Err(ChainSdkError::ConfigError(
+                    "centralized_endpoint must use https (http is only allowed for loopback)"
+                        .into(),
+                ))
+            }
+        }
+        other => Err(ChainSdkError::ConfigError(format!(
+            "centralized_endpoint scheme must be http or https, got {other}"
+        ))),
     }
 }
 
@@ -805,6 +855,11 @@ fn validate_for_build(config: &ChainSdkConfig) -> Result<(), ChainSdkError> {
         return Err(ChainSdkError::ConfigError(
             "participant.controller_did is required (did-sdk needs a participant DID)".into(),
         ));
+    }
+    if let Some(root) = config.attestation_trust_root.as_deref() {
+        did_sdk::keyvault_core::crypto::decode_did_key_pubkey(root).map_err(|error| {
+            ChainSdkError::ConfigError(format!("invalid attestation_trust_root: {error}"))
+        })?;
     }
     Ok(())
 }
@@ -858,6 +913,7 @@ fn assemble_core_with_vault(
         config,
         role,
         keys,
+        participant_did_override: std::sync::RwLock::new(None),
     })
 }
 

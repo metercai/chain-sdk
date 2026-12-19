@@ -80,6 +80,9 @@ pub enum ChainSdkError {
     /// VC 缺少 `_sd` / `_sd_alg`，或 VP 缺少必要的 disclosures。
     #[error("Missing selective disclosure data: {0}")]
     DisclosureMissing(String),
+    /// did-sdk proof/VC/VP verification failed with a stable reason.
+    #[error("Credential verification failed: {0:?}")]
+    VerificationFailed(did_sdk::VerificationReason),
     /// `_sd_alg` 不是受支持的算法。
     #[error("Unsupported SD algorithm: {0}")]
     SdAlgUnsupported(String),

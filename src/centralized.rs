@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use async_lock::RwLock;
 use async_trait::async_trait;
+use base64::Engine as _;
 use futures::{SinkExt, StreamExt};
 use reqwest::{Client, StatusCode, Url};
 use serde::de::DeserializeOwned;
@@ -22,6 +23,9 @@ use crate::{
     ChainSdk, ChainSdkError, DidDocument, DidRecord, Ed25519PublicKey, Ed25519Signature, EventData,
     HealthStatus, ParticipantRecord, SdkCore, SdkRole, Unsubscribe,
 };
+
+const MAX_ANCHOR_CACHE_ENTRIES: usize = 1024;
+const MAX_READ_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct CacheEntry {
@@ -51,6 +55,12 @@ pub struct CentralizedChainSdk {
 
 impl CentralizedChainSdk {
     pub(crate) fn new(core: SdkCore) -> Result<Self, ChainSdkError> {
+        if core.config.mode != crate::config::ChainSdkMode::Centralized {
+            return Err(ChainSdkError::ConfigError(
+                "CentralizedChainSdk requires mode = centralized".into(),
+            ));
+        }
+        crate::config::validate_centralized_endpoint(&core.config.centralized_endpoint)?;
         let http = Client::builder()
             .timeout(Duration::from_secs(10))
             .user_agent(concat!("chain-sdk/", env!("CARGO_PKG_VERSION")))
@@ -105,11 +115,7 @@ impl CentralizedChainSdk {
         if !response.status().is_success() {
             return Err(status_error(response.status(), op));
         }
-        response
-            .json::<T>()
-            .await
-            .map(Some)
-            .map_err(|error| ChainSdkError::NetworkError(format!("{op}: invalid JSON: {error}")))
+        read_json_limited(response, op).await.map(Some)
     }
 
     async fn fetch_required<T: DeserializeOwned>(
@@ -121,10 +127,7 @@ impl CentralizedChainSdk {
         if !response.status().is_success() {
             return Err(status_error(response.status(), op));
         }
-        response
-            .json::<T>()
-            .await
-            .map_err(|error| ChainSdkError::NetworkError(format!("{op}: invalid JSON: {error}")))
+        read_json_limited(response, op).await
     }
 
     fn cache_fresh(&self, entry: &CacheEntry) -> bool {
@@ -294,7 +297,8 @@ fn map_server_code(error: &ServerError, context: ErrorContext<'_>) -> Option<Cha
         | "INVALID_DID_SIGNATURE"
         | "INVALID_OPERATOR_SIGNATURE"
         | "INVALID_DELEGATION_SIGNATURE"
-        | "ISSUER_NOT_AUTHORIZED" => Some(ChainSdkError::Unauthorized(message)),
+        | "ISSUER_NOT_AUTHORIZED"
+        | "DOMAIN_NOT_AUTHORIZED" => Some(ChainSdkError::Unauthorized(message)),
         "PARTICIPANT_ALREADY_EXISTS"
         | "DID_ALREADY_BOUND"
         | "OPERATOR_ALREADY_BOUND"
@@ -327,10 +331,7 @@ async fn parse_json<T: DeserializeOwned>(
     if !response.status().is_success() {
         return Err(map_server_error(response, op, context).await);
     }
-    response
-        .json::<T>()
-        .await
-        .map_err(|error| ChainSdkError::NetworkError(format!("{op}: invalid JSON: {error}")))
+    read_json_limited(response, op).await
 }
 
 async fn ensure_success(
@@ -343,6 +344,35 @@ async fn ensure_success(
     } else {
         Err(map_server_error(response, op, context).await)
     }
+}
+
+async fn read_json_limited<T: DeserializeOwned>(
+    mut response: reqwest::Response,
+    op: &str,
+) -> Result<T, ChainSdkError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_READ_BODY_BYTES as u64)
+    {
+        return Err(ChainSdkError::NetworkError(format!(
+            "{op}: response body exceeds {MAX_READ_BODY_BYTES} bytes"
+        )));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| ChainSdkError::NetworkError(format!("{op}: read body: {error}")))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_READ_BODY_BYTES {
+            return Err(ChainSdkError::NetworkError(format!(
+                "{op}: response body exceeds {MAX_READ_BODY_BYTES} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body)
+        .map_err(|error| ChainSdkError::NetworkError(format!("{op}: invalid JSON: {error}")))
 }
 
 fn status_error(status: StatusCode, op: &str) -> ChainSdkError {
@@ -379,7 +409,7 @@ impl RoleGate for CentralizedChainSdk {
 #[async_trait]
 impl ChainSdk for CentralizedChainSdk {
     fn participant_did(&self) -> &str {
-        &self.core.config.participant.controller_did
+        self.core.participant_did()
     }
 
     fn capabilities(&self) -> crate::config::Capabilities {
@@ -432,7 +462,21 @@ impl ChainSdk for CentralizedChainSdk {
             .ok_or_else(|| ChainSdkError::AnchorNotFound(anchor_id.to_string()))?;
 
         if self.ttl_secs > 0 {
-            self.anchors.write().await.insert(
+            let mut cache = self.anchors.write().await;
+            if !cache.contains_key(anchor_id) && cache.len() >= MAX_ANCHOR_CACHE_ENTRIES {
+                let ttl = Duration::from_secs(self.ttl_secs);
+                cache.retain(|_, entry| entry.inserted.elapsed() < ttl);
+                if cache.len() >= MAX_ANCHOR_CACHE_ENTRIES {
+                    if let Some(oldest) = cache
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.inserted)
+                        .map(|(key, _)| key.clone())
+                    {
+                        cache.remove(&oldest);
+                    }
+                }
+            }
+            cache.insert(
                 anchor_id.to_string(),
                 CacheEntry {
                     value: anchor.clone(),
@@ -449,16 +493,21 @@ impl ChainSdk for CentralizedChainSdk {
             .fetch_optional::<AnchorRecord>(url, "get_anchor")
             .await?
             .ok_or_else(|| ChainSdkError::AnchorNotFound(anchor_id.to_string()))?;
-        if self.ttl_secs > 0 {
-            self.anchors.write().await.insert(
-                anchor_id.to_string(),
-                CacheEntry {
-                    value: anchor.clone(),
-                    inserted: Instant::now(),
-                },
-            );
-        }
         Ok(anchor)
+    }
+
+    async fn get_anchor_for_verification(
+        &self,
+        anchor_id: &str,
+    ) -> Result<AnchorRecord, ChainSdkError> {
+        let mut nonce_bytes = [0u8; 32];
+        getrandom::fill(&mut nonce_bytes).map_err(|error| {
+            ChainSdkError::ChainUnavailable(format!("verification nonce entropy: {error}"))
+        })?;
+        let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce_bytes);
+        let attested = self.get_anchor_attested(anchor_id, &nonce).await?;
+        serde_json::from_str(&attested.anchor_json)
+            .map_err(|error| ChainSdkError::AttestationInvalid(format!("anchor_json: {error}")))
     }
 
     async fn list_anchors(
@@ -499,8 +548,30 @@ impl ChainSdk for CentralizedChainSdk {
                 query.append_pair("anchor_type", anchor_type.as_str());
             }
         }
-        self.fetch_required::<Vec<AnchorSummary>>(url, "list_anchors_by_subject")
-            .await
+        let listed = self
+            .fetch_required::<Vec<AnchorSummary>>(url, "list_anchors_by_subject")
+            .await?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        Ok(listed
+            .into_iter()
+            .filter(|entry| !entry.revoked && (entry.valid_until == 0 || entry.valid_until > now))
+            .filter(|entry| {
+                anchor_type
+                    .as_ref()
+                    .is_none_or(|expected| &entry.anchor_type == expected)
+            })
+            .filter(|entry| {
+                entry.subject.as_ref().is_some_and(|value| match value {
+                    crate::types::AnchorSubject::Email(email)
+                    | crate::types::AnchorSubject::Domain(email) => {
+                        email.eq_ignore_ascii_case(subject)
+                    }
+                })
+            })
+            .collect())
     }
 
     async fn get_participant(
@@ -559,12 +630,6 @@ impl ChainSdk for CentralizedChainSdk {
         anchor_id: &str,
         nonce: &str,
     ) -> Result<AttestedAnchor, ChainSdkError> {
-        let mut url = self.url(&["anchors", anchor_id, "attested"])?;
-        url.query_pairs_mut().append_pair("nonce", nonce);
-        let attested = self
-            .fetch_optional::<AttestedAnchor>(url, "get_anchor_attested")
-            .await?
-            .ok_or_else(|| ChainSdkError::AnchorNotFound(anchor_id.to_string()))?;
         let trust_root = self
             .core
             .config
@@ -575,6 +640,17 @@ impl ChainSdk for CentralizedChainSdk {
                     "attestation_trust_root is required to verify get_anchor_attested".into(),
                 )
             })?;
+        if nonce.trim().is_empty() || nonce.len() > 256 {
+            return Err(ChainSdkError::InvalidArgument(
+                "attestation nonce must be 1..=256 characters".into(),
+            ));
+        }
+        let mut url = self.url(&["anchors", anchor_id, "attested"])?;
+        url.query_pairs_mut().append_pair("nonce", nonce);
+        let attested = self
+            .fetch_optional::<AttestedAnchor>(url, "get_anchor_attested")
+            .await?
+            .ok_or_else(|| ChainSdkError::AnchorNotFound(anchor_id.to_string()))?;
         crate::verify_attested_anchor(&attested, anchor_id, nonce, trust_root)?;
         Ok(attested)
     }
@@ -715,7 +791,9 @@ impl ChainSdk for CentralizedChainSdk {
                 ..Default::default()
             },
         )
-        .await
+        .await?;
+        self.core.set_self_controller_did(new_controller_did);
+        Ok(())
     }
 
     async fn sign_participant_assertion(
@@ -848,6 +926,14 @@ impl crate::service_identity::ServiceIdentityRegistry for CentralizedChainSdk {
             return Ok(ServiceBindingVerification {
                 valid: false,
                 reason: Some("service is not active".into()),
+            });
+        }
+        if binding.scope_id != identity.service_id
+            || binding.scope_kind != identity.service_kind.scope_kind()
+        {
+            return Ok(ServiceBindingVerification {
+                valid: false,
+                reason: Some("binding scope does not match the service".into()),
             });
         }
         let role = match binding.subject_kind.as_str() {

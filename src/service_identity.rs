@@ -4,7 +4,7 @@
 //! - chain-owner-sdk owns governance/registry writes;
 //! - key/DID lifecycle is delegated to did-sdk `SelfIdentityManager`.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -29,6 +29,17 @@ pub enum ServiceKind {
     AdvancedPlatform,
     /// chain-owner service.
     ChainOwner,
+}
+
+impl ServiceKind {
+    /// Registry scope kind required for this service category.
+    pub fn scope_kind(self) -> &'static str {
+        match self {
+            Self::BaseGateway => "system",
+            Self::AdvancedPlatform => "platform",
+            Self::ChainOwner => "chain_owner",
+        }
+    }
 }
 
 /// Role of a binding/credential.
@@ -196,11 +207,9 @@ impl SelfIdentityBinding {
                 "credential fields must not contain line breaks".into(),
             ));
         }
-        if self.roles.is_empty()
-            || self.roles.iter().any(|role| {
-                role.is_empty() || role.contains(',') || role.contains('\n') || role.contains('\r')
-            })
-        {
+        if self.roles.iter().any(|role| {
+            role.is_empty() || role.contains(',') || role.contains('\n') || role.contains('\r')
+        }) {
             return Err(ChainSdkError::ServiceIdentityBindingInvalid(
                 "roles must be non-empty and must not contain commas or line breaks".into(),
             ));
@@ -392,7 +401,80 @@ pub struct ServiceIdentityManager {
     registry: Arc<dyn ServiceIdentityRegistry>,
 }
 
+struct ProviderSlot {
+    provider: Arc<OnceLock<Weak<dyn SelfIdentityBindingProvider>>>,
+}
+
+#[async_trait]
+impl SelfIdentityBindingProvider for ProviderSlot {
+    async fn bindings(
+        &self,
+        self_id: &str,
+    ) -> Result<Vec<SelfIdentityBindingView>, did_sdk::DidSdkError> {
+        let provider = self
+            .provider
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or(did_sdk::DidSdkError::SelfIdentityBindingUnavailable)?;
+        provider.bindings(self_id).await
+    }
+
+    async fn verify_binding(
+        &self,
+        self_id: &str,
+        did: &str,
+        credential: &[u8],
+    ) -> Result<SelfIdentityBindingVerification, did_sdk::DidSdkError> {
+        let provider = self
+            .provider
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or(did_sdk::DidSdkError::SelfIdentityBindingUnavailable)?;
+        provider.verify_binding(self_id, did, credential).await
+    }
+}
+
 impl ServiceIdentityManager {
+    /// Build both did-sdk managers over a shared host vault and wire this
+    /// manager as their binding provider.
+    pub async fn from_vault(
+        vault: Arc<dyn KeyVault>,
+        service_state: Arc<dyn SelfIdentityStateStore>,
+        issuer_state: Arc<dyn SelfIdentityStateStore>,
+        registry: Arc<dyn ServiceIdentityRegistry>,
+    ) -> Result<Arc<Self>, ChainSdkError> {
+        let provider_slot = Arc::new(OnceLock::new());
+        let provider = Arc::new(ProviderSlot {
+            provider: Arc::clone(&provider_slot),
+        });
+        let service_dids = Arc::new(
+            SelfIdentityManager::open(
+                Arc::clone(&vault),
+                KeyNamespace::ServiceDid,
+                Some(provider.clone()),
+                service_state,
+            )
+            .await
+            .map_err(crate::did_adapter::map_did_err)?,
+        );
+        let issuer_dids = Arc::new(
+            SelfIdentityManager::open(vault, KeyNamespace::IssuerDid, Some(provider), issuer_state)
+                .await
+                .map_err(crate::did_adapter::map_did_err)?,
+        );
+        let manager = Arc::new(Self {
+            service_dids,
+            issuer_dids,
+            registry,
+        });
+        let provider_handle: Arc<dyn SelfIdentityBindingProvider> = manager.clone();
+        let weak: Weak<dyn SelfIdentityBindingProvider> = Arc::downgrade(&provider_handle);
+        provider_slot
+            .set(weak)
+            .map_err(|_| ChainSdkError::ConfigError("binding provider slot already set".into()))?;
+        Ok(manager)
+    }
+
     /// Construct the runtime manager with ServiceDID and IssuerDID did-sdk managers.
     pub fn new(
         service_dids: Arc<SelfIdentityManager>,
@@ -502,6 +584,43 @@ impl ServiceIdentityManager {
         self.issuer_dids.generate(label).await.map_err(|error| {
             ChainSdkError::SignerUnavailable(format!("local IssuerDID generation: {error}"))
         })
+    }
+
+    /// Read binding views through the wired did-sdk provider.
+    pub async fn local_bindings(
+        &self,
+        self_id: &str,
+    ) -> Result<Vec<SelfIdentityBindingView>, ChainSdkError> {
+        self.service_dids
+            .bindings(self_id)
+            .await
+            .map_err(crate::did_adapter::map_did_err)
+    }
+
+    /// Verify a local binding through the wired did-sdk provider.
+    pub async fn local_verify_binding(
+        &self,
+        self_id: &str,
+        did: &str,
+        credential: &[u8],
+    ) -> Result<SelfIdentityBindingVerification, ChainSdkError> {
+        self.service_dids
+            .verify_binding(self_id, did, credential)
+            .await
+            .map_err(crate::did_adapter::map_did_err)
+    }
+
+    /// Import keys already present in the shared vault into did-sdk state.
+    pub async fn adopt_existing_keys(&self) -> Result<(), ChainSdkError> {
+        self.service_dids
+            .import_existing_keys()
+            .await
+            .map_err(crate::did_adapter::map_did_err)?;
+        self.issuer_dids
+            .import_existing_keys()
+            .await
+            .map_err(crate::did_adapter::map_did_err)?;
+        Ok(())
     }
 }
 

@@ -3,7 +3,7 @@
 | Item | Value |
 |---|---|
 | Document | ChainSdk interface contract and implementation specification |
-| Package | `chain-sdk` `0.4.0-rc.1` R1 pre-release (did-sdk 0.5 pre-release base) |
+| Package | `chain-sdk` `0.4.0-rc.2` R1 pre-release (did-sdk 0.5 pre-release base) |
 | Status | R1 audit build; did-sdk pin `d75c5fe` (pre-release), SD v2, service-issued VC via did-sdk, no final release tag. Mock/Centralized are the implemented backends; the Substrate Chain backend remains future work. |
 | Audience | Service-side Rust applications (gateways, issuers, verifiers), `chain-owner-sdk`, `did-sdk` maintainers |
 | Normative | This document is the single source of truth for the contract. Any change follows §13. |
@@ -103,8 +103,10 @@ Rules:
    strictly one-way.
 5. Gateway-proxied anchor reads must remain distinguishable from authoritative anchor storage.
    The gateway is a proxy: it may refuse service, but must not alter or replay anchor reads.
-   Therefore M3 read responses must carry a chain-owner attestation (owner decision A; §14 T4),
-   and M4 replaces/extends it with a chain proof.
+   Therefore M3 **anchor** read responses carry a chain-owner attestation (owner decision A;
+   §14 T4), and M4 replaces/extends it with a chain proof. Participant and service-registry
+   reads are not G8-attested in this release; they require a pinned/authenticated chain-owner
+   transport. A proxy that can alter those reads can still alter issuer authorization.
 6. There is no `did-sdk<Client>`/`did-sdk<Server>` split. The user-side base is the single
    did-sdk; chain-sdk is the service-side superset and is the only place for `did:web`,
    participant/issuer signing and service VC issuance coordination.
@@ -152,7 +154,7 @@ Privilege violations are identical across backends:
 
 | Capability | `Verifier` | `Issuer` | Config |
 |---|---|---|---|
-| `did-resolution` | yes | yes | `capabilities.did_resolution` (default `true`; `false` makes resolution methods return `Unsupported`) |
+| `did-resolution` | yes | yes | `capabilities.did_resolution` (default `true`; `false` makes resolution methods and SD verification return `Unsupported`) |
 | `vc-wallet` / SD / VC verification | included from did-sdk; runtime enable/disable | included; runtime enable/disable | `capabilities.vc_wallet` (default `true`; `false` makes chain-sdk service VC/SD paths return `Unsupported`) |
 | `issuer-signing` | no | yes | `capabilities.issuer_signing` (default `true`; forced `false` for Verifier; `false` makes assertion signing return `SignerUnavailable`) |
 | `KeyVault` | not loaded | two keys | — |
@@ -181,6 +183,15 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
 
     async fn get_anchor(&self, anchor_id: &str) -> Result<AnchorRecord, ChainSdkError>;
     async fn get_anchor_fresh(&self, anchor_id: &str) -> Result<AnchorRecord, ChainSdkError>;
+    async fn get_anchor_for_verification(
+        &self,
+        anchor_id: &str,
+    ) -> Result<AnchorRecord, ChainSdkError>;
+    async fn get_anchor_attested(
+        &self,
+        anchor_id: &str,
+        nonce: &str,
+    ) -> Result<AttestedAnchor, ChainSdkError>;
     async fn list_anchors(
         &self,
         anchor_type: Option<AnchorType>,
@@ -209,6 +220,13 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
         anchor_type: AnchorType,
         payload_hash: &str,
         valid_until: u64,
+    ) -> Result<String, ChainSdkError>;
+    async fn create_anchor_with_options(
+        &self,
+        anchor_type: AnchorType,
+        payload_hash: &str,
+        valid_until: u64,
+        options: AnchorCreateOptions,
     ) -> Result<String, ChainSdkError>;
     async fn revoke_anchor(&self, anchor_id: &str) -> Result<(), ChainSdkError>;
     async fn renew_anchor(&self, anchor_id: &str, new_valid_until: u64) -> Result<(), ChainSdkError>;
@@ -252,18 +270,32 @@ pub type Unsubscribe = Box<dyn FnOnce() + Send + Sync>;
 - `resolve_did` resolves the **on-chain** DID record from the backend; it is not delegated to
   `did-sdk`. `resolve_did_key` is offline `did:key` decoding; `resolve_did_web` is a **chain-sdk
   service extension** (HTTPS), not a did-sdk capability.
-- `preflight` loads both configured issuer keys (Verifier is a no-op); hosts should call it at
+- `ChainDidWebResolver` rejects private/non-global literal and DNS results, disables redirects
+  and environment proxies, limits bodies to 1 MiB, and caches successful documents for 60s
+  (256 entries; `with_cache_ttl(Duration::ZERO)` disables).
+- `preflight` loads both configured issuer keys and, for Centralized + `vc_wallet`, requires
+  `attestation_trust_root`; hosts should call it at
   startup because the synchronous constructors cannot await the KeyVault.
 - `set_request_handler` installs the host service-issuance policy. chain-sdk wraps the handler
   with a 30 second timeout; no handler means `ConfirmationUnavailable`, and a denial/timeout is
   compensated by revoking an already-created anchor.
+- **Known did-sdk ordering limitation (R1 waiver):** did-sdk creates the anchor before invoking
+  the host handler, so confirmation is not a pre-write gate. A denied/timeout issuance leaves a
+  revoked anchor and its metadata; ambiguous create responses without an id cannot be
+  compensated. The handler also does not receive anchor type/validity/subject/public_payload.
+  Fixing this requires a did-sdk ordering/metadata change; tracked for R2/R3.
 - `capabilities` returns the effective flags after role convergence. DID resolution,
   service VC/SD paths and assertion signing enforce `did_resolution`, `vc_wallet` and
   `issuer_signing` respectively.
-- `get_anchor_fresh` bypasses TTL caches and is used by verification/status checks.
-- `list_anchors_by_subject` is the current chain-owner public listing; it returns `AnchorSummary`
-  and requires a non-empty subject. `check_credential_status` resolves `credentialStatus.anchorId`
-  references through fresh anchor reads and returns `did_sdk::CredentialStatus`.
+- `get_anchor_fresh` bypasses TTL caches for callers that need a freshness guarantee;
+  verification/status checks use `get_anchor_for_verification`.
+- `get_anchor_for_verification` is the authenticated read for security decisions.
+  Mock returns its trusted in-process record; Centralized uses the G8 attested path with a
+  fresh random nonce and requires `attestation_trust_root`.
+- `list_anchors_by_subject` is the current chain-owner public listing; it returns `AnchorSummary`,
+  requires a non-empty subject, and re-filters results client-side. `check_credential_status`
+  resolves `credentialStatus.anchorId` references through authenticated anchor reads and returns
+  `did_sdk::CredentialStatus`.
 
 ### 3.2 `SelectiveDisclosure` (supertrait)
 
@@ -291,7 +323,7 @@ See §7.
 | Type | Fields (normative) |
 |---|---|
 | `ParticipantRecord` | `participant_id: u32`, `controller_did: String`, `operator: String` (SS58), `chain_role: ChainRole`, `business_types: Vec<BusinessType>`, `authorized_domains: Vec<String>`, `active: bool` |
-| `AnchorRecord` | `anchor_id`, `anchor_type: AnchorType`, `submitter_id: u32`, `issuer_did: String`, `delegated_by_did: Option<String>`, `payload_hash: String`, `service_id: Option<String>` (M3 supplement; AIMail M3 anchors required), `revoked: bool`, `created_at: u64`, `valid_until: u64` |
+| `AnchorRecord` | `anchor_id`, `anchor_type: AnchorType`, `submitter_id: u32`, `issuer_did: String`, `delegated_by_did: Option<String>`, `payload_hash: String`, `revoked: bool`, `created_at: u64`, `valid_until: u64`, `subject: Option<AnchorSubject>`, `public_payload: Option<serde_json::Value>`, `service_id: Option<String>` |
 | `AnchorSummary` | public subject-scoped projection: `anchor_id`, `anchor_type`, `issuer_did`, `payload_hash`, `revoked`, `created_at`, `valid_until`, `subject`, `public_payload` |
 | `AnchorCreateOptions` | `subject: Option<AnchorSubject>`, `public_payload: Option<serde_json::Value>`, `service_id: Option<String>` |
 | `SdIssueRequest` | `credential_type`, `subject_did`, `mandatory_claims`, `disclosable_claims`, `anchor_type` (must be `IssuedVc`), `valid_until`, `anchor_options`, `expiration_date`, `credential_status` |
@@ -306,7 +338,7 @@ See §7.
 | `Ed25519PublicKey` | newtype over `[u8; 32]` |
 
 `AnchorType`: `EmailBinding`, `DomainControl`, `DidDocument`, `Warrant`, `Delegation`,
-`OrgMembership`, `IssuedVc`, `GatewayAccess`, `Custom(String)`. JSON form:
+`OrgMembership`, `IssuedVc`, `GatewayAccess`, `KeyEncryption`, `Custom(String)`. JSON form:
 `{"kind":"EmailBinding"}` or `{"kind":"Custom","name":"..."}`.
 
 `BusinessType`: `ChainOwner`, `LegalAnchor`, `CarrierWitness`, `AppMembership`, `EmailBinding`,
@@ -328,7 +360,7 @@ inside the payload (did-sdk's `IssuedVc-v1` input already does).
 | Access | `Unauthorized`, `KeyNamespaceViolation`, `SignerUnavailable` |
 | Transport | `ChainUnavailable`, `NetworkError` |
 | Input / signing | `InvalidArgument`, `SigningFailed`, `UserRejected`, `ConfirmationUnavailable`, `Timeout`, `Unsupported`, `ConfigError` |
-| Selective disclosure | `DisclosureHashMismatch`, `DisclosureDuplicate`, `DisclosureAmbiguous`, `DisclosureMissing`, `SdAlgUnsupported` |
+| Selective disclosure | `DisclosureHashMismatch`, `DisclosureDuplicate`, `DisclosureAmbiguous`, `DisclosureMissing`, `SdAlgUnsupported`, `VerificationFailed(VerificationReason)` |
 
 `KeyVaultError` is mapped through **one** function (`map_vault_err`). All 13 variants are covered:
 
@@ -373,8 +405,8 @@ not accept caller-chosen local ids.
 
 Therefore `key_vault.keys.operator` and `participant_did` must reference **existing** keys.
 `chain-sdk` never silently creates identity keys. `mini_cli init-keys` generates both keys in the
-configured `FileKeystore` and prints the actual `KeyId`s for configuration. `health_check` on an
-`Issuer` reports missing keys.
+configured `FileKeystore` and prints the actual `KeyId`s for configuration. Call
+`ChainSdk::preflight` on an `Issuer` to fail fast on missing keys.
 
 ### 4.3 Password resolution
 
@@ -413,7 +445,7 @@ the vault once and inject it. The SDK then never opens a second keystore.
 |---|---|
 | `build_key_vault(&cfg)` | Opens/constructs the vault described by the config (`file-keystore` needs a resolved password; `memory-keystore` is fresh; unknown scheme → `ConfigError`). |
 | `build_chain_sdk_with_vault(&cfg, vault)` | Builds the selected backend with the supplied vault. |
-| `build_mock_chain_sdk_with_vault`, `build_centralized_chain_sdk_with_vault`, `build_chain_mode_sdk_with_vault` | Concrete-type variants. |
+| `build_mock_chain_sdk_with_vault`, `build_centralized_chain_sdk_with_vault` | Concrete-type variants. |
 
 Rules:
 
@@ -485,8 +517,9 @@ headers = x-chain-signer: <KeyId>
 numbers are rejected**. `op` values are the method names above.
 
 **Cache.** `get_anchor` is cached (TTL = `cache_ttl_secs`; `0` disables). `revoke_anchor` and
-`renew_anchor` invalidate the cached entry. Verification/status paths use `get_anchor_fresh`,
-which bypasses the TTL cache.
+`renew_anchor` invalidate the cached entry. Verification/status paths use
+`get_anchor_for_verification`; Centralized uses the G8 attested path with a fresh nonce instead
+of the cache.
 
 **Events.** `GET {endpoint}/events` WebSocket; each text frame is one `EventData` JSON object.
 Connection is established lazily on the first subscription, reconnects with a 1 s delay, and stays
@@ -570,13 +603,15 @@ controller_did (did:web, identity root)
 
 `did_participant` and `account_participant` indexes are maintained together.
 `update_controller_did` migrates the DID index and rejects a DID already bound to another
-participant. `operator` is never changed by `chain-sdk` (governance-only operation).
+participant. A successful self-update also updates `participant_did()` for subsequent local
+issuance/anchor writes; external controller rotation still requires rebuilding/restarting the
+SDK. `operator` is never changed by `chain-sdk` (governance-only operation).
 
 ### 6.2 `business_types` (S20)
 
 `business_types` is descriptive metadata for discovery/UX. It **must not** be consulted for
-authorization. The only inputs are `SdkRole`, `chain_role` (informational) and
-`authorized_domains`.
+authorization. The only inputs are `SdkRole`, `chain_role` (also used by verification's issuer
+check) and `authorized_domains`.
 
 ### 6.3 Delegated anchor semantics (S16)
 
@@ -659,13 +694,16 @@ Unselected disclosures are not sent. `_sd` in the VC still contains their hashes
 ```text
 1. compare challenge and domain with the session; require VP disclosures and a credential
 2. did-sdk verify_vp: holder proof, VC proofs, disclosure hashes, `_sd_alg == "sha-256-v2"`
-3. reject a credential whose `credentialSubject.id` is not the VP holder
-4. for each VC: top-level `anchor_id` exists, fresh-read the anchor, reject revoked/expired
+3. reject a credential whose `credentialSubject.id` is not the VP holder; reject a VP with
+   more than 8 credentials (chain-sdk SD profile limit)
+4. for each VC: top-level `anchor_id` exists, read it through the authenticated verification
+   path, reject revoked/expired
    (`valid_until != 0 && now >= valid_until`), require `anchor_type == IssuedVc`,
    `anchor.issuer_did == credential.issuer`, and a registered active Issuer/ChainOwner
    participant controller for the issuer
-5. if `credentialStatus` is present, resolve every `anchorId` through fresh chain reads;
-   revoked/unknown anchors or unsupported status entries fail closed
+5. if `credentialStatus` is present, resolve every `anchorId` through authenticated reads
+   (at most 8 status entries per VC and 32 total across the VP); revoked/unknown anchors or
+   unsupported status entries fail closed
 6. recompute anchor payload hash and compare with the anchored value
 7. return per-credential anchors/disclosures plus the legacy aggregate `anchor_id` and
    `disclosed` map/`undisclosed_count`
@@ -727,11 +765,11 @@ mode = "mock"                   # mock | centralized
 role = "issuer"                 # verifier | issuer
 participant_id = 4
 cache_ttl_secs = 300
+# attestation_trust_root = "did:key:..."  # required for Centralized verified anchor reads
 # Reserved (no runtime effect in this release):
 # chain_endpoint = "ws://127.0.0.1:9944"
 # require_finalized_node = true
 # valid_until_refresh_window_secs = 86400
-# attestation_trust_root = "did:key:..."  # required for get_anchor_attested
 
 [chain_sdk.key_vault]
 scheme = "file-keystore"        # file-keystore | memory-keystore
@@ -772,8 +810,9 @@ endpoint = "http://localhost:8080"
 | `CHAIN_KEYSTORE_PASSWORD` | keystore password (Issuer, file-keystore) |
 | `CHAIN_SDK_KEYVAULT_SCHEME` / `_PATH` / `_PASSWORD_FILE` | keystore |
 | `CHAIN_SDK_OPERATOR_KEY_ID` / `CHAIN_SDK_PARTICIPANT_DID_KEY_ID` | key ids |
-| `CHAIN_SDK_VC_WALLET` / `CHAIN_SDK_ISSUER_SIGNING` | capabilities |
-| `CHAIN_SDK_CENTRALIZED_ENDPOINT` / `CHAIN_SDK_CHAIN_ENDPOINT` | endpoints |
+| `CHAIN_SDK_VC_WALLET` / `CHAIN_SDK_DID_RESOLUTION` / `CHAIN_SDK_ISSUER_SIGNING` | capabilities |
+| `CHAIN_SDK_ATTESTATION_TRUST_ROOT` | G8 verification trust root |
+| `CHAIN_SDK_CENTRALIZED_ENDPOINT` | endpoint; `CHAIN_SDK_CHAIN_ENDPOINT` is reserved |
 | `CHAIN_SDK_REQUIRE_FINALIZED` / `CHAIN_SDK_CACHE_TTL_SECS` | behaviour |
 | `CHAIN_SDK_DID_VC_STORAGE_PATH` / `CHAIN_SDK_MOCK_STATE_PATH` | storage |
 
@@ -795,7 +834,7 @@ All items below are re-exported from the crate root (`chain_sdk::...`).
 |---|---|
 | `build_key_vault(&cfg)` | Open/construct a `KeyVault` once. |
 | `build_chain_sdk_with_vault(&cfg, vault)` | Build `Arc<dyn ChainSdk>` with an injected vault. |
-| `build_mock_chain_sdk_with_vault`, `build_centralized_chain_sdk_with_vault`, `build_chain_mode_sdk_with_vault` | Concrete backends with an injected vault. |
+| `build_mock_chain_sdk_with_vault`, `build_centralized_chain_sdk_with_vault` | Concrete backends with an injected vault. |
 | `MockStateHandle::new(state)`, `snapshot()`, `update(..)` | Shared Mock state (`Arc<RwLock<MockState>>`). |
 | `MockChainSdk::state_handle()`, `persist()` | Share state / persist explicitly. |
 | `build_mock_chain_sdk_with_state_handle(&cfg, handle)` | Mock backend sharing caller state. |
@@ -849,8 +888,9 @@ Cross-compilation is performed **only on GitHub Actions runners**. Toolchain: Ru
 - Centralized writes sign `op + canonical JSON`; the canonical form rejects floats and is
   documented so the service can reproduce it byte-for-byte.
 - `UserRejected` is propagated 1:1 from the vault, never string-matched.
-- Selective-disclosure verification reuses the did-sdk 0.5 base for holder/VC/disclosure checks; anchor, issuer
-  registration, credentialStatus and fresh-read policy are checked by `chain-sdk`.
+- Selective-disclosure verification reuses the did-sdk 0.5 base for holder/VC/disclosure checks; anchor,
+  issuer registration, credentialStatus and authenticated anchor-read policy are checked by
+  `chain-sdk`. Participant/service reads remain a trusted-transport boundary.
 - Mock mode is for tests only; `health_check.mode` exposes the active backend.
 - The privacy limits in §7.7 are part of the contract and must not be overstated.
 
@@ -909,7 +949,7 @@ Additional platform criteria:
 | V4 | Undisclosed values invisible | `tests/sd_verify.rs` |
 | V5 | Anchor revoked/expired check | `tests/sd_verify.rs` |
 | V6 | Tamper detection | `tests/sd_verify.rs` |
-| V7 | Duplicate disclosure detection; holder-subject and anchor/issuer/status checks; fresh reads | `tests/sd_verify.rs`, `tests/credential_status.rs` |
+| V7 | Duplicate disclosure detection; holder-subject and anchor/issuer/status checks; authenticated anchor reads | `tests/sd_verify.rs`, `tests/credential_status.rs` |
 | P1 | Cross-VC unlinkability | `tests/sd_issue.rs` |
 | P2 | Same-VC linking documented as accepted | §7.7 |
 | P3 | Dictionary-attack protection | random salt |
@@ -969,9 +1009,9 @@ targets for the next `chain-sdk` release, not claims about v0.1.1.
 | ID | Change | Reason / status |
 |---|---|---|
 | T1 | Re-export `did_sdk` and the `did_sdk::keyvault_core` surface used by public signatures; make `SdDisclosure`/`SdPresentation` and any did-sdk-typed APIs reachable through `chain_sdk` | Enforce the §1.4 nesting. Implemented: `chain-sdk` re-exports `did_sdk` and `did_sdk::keyvault_core`; `chain-owner-sdk` and the centralized service consume only `chain-sdk` re-exports and have no direct did-sdk/keyvault-core dependency. |
-| T2 | Add `AnchorType::KeyEncryption` as a first-class variant | AIMail's `KeyEncryption` anchor must not be a `Custom` workaround; current `AnchorType` has no `KeyEncryption`. M3 emits `KeyEncryption` and requires root registration. |
-| T3 | Add optional `AnchorRecord.public_payload` (and corresponding create/read support) | KeyEncryption `enc_pub` must be readable through chain-sdk/chain-owner, verified by payload_hash; current record has only payload_hash. |
-| T4 | Define a verifiable anchor read for gateway-proxied reads (G8, owner decision = A) | **Required.** Current `get_anchor`/Centralized GET returns unsigned `AnchorRecord`; a gateway proxy could alter/replay it. Target: add `AttestedAnchor { anchor_json, proof }`, where `anchor_json` is the exact UTF-8 anchor JSON and `proof = {version:1, nonce, attested_at, signer (did:key), signature (lowercase hex)}`; signature is Ed25519 over `AnchorAttestation-v1\n{nonce}\n{attested_at}\n{anchor_json}`. `nonce` is a fresh 32-byte base64url string generated by the SDK and passed unchanged through the gateway. `get_anchor_attested(anchor_id, nonce)` and the chain-owner endpoint are implemented; chain-sdk verifies the G8 proof and fails closed unless `attestation_trust_root` is configured. Pinning/verification in the consuming AIMail/gateway path is still pending. Unsigned `get_anchor` remains internal/admin; verification uses fresh reads and an attested path remains a consumer requirement. |
+| T2 | `AnchorType::KeyEncryption` as a first-class variant | Implemented; M3 emits `KeyEncryption` and requires root registration. |
+| T3 | Optional `AnchorRecord.public_payload` and create/read support | Implemented; KeyEncryption `enc_pub` is readable through chain-sdk/chain-owner and remains covered by payload_hash. |
+| T4 | Define a verifiable anchor read for gateway-proxied reads (G8, owner decision = A) | **Implemented for anchors.** `AttestedAnchor { anchor_json, proof }` uses `AnchorAttestation-v1\n{nonce}\n{attested_at}\n{anchor_json}` with a fresh 32-byte base64url nonce; `get_anchor_attested` fails closed without `attestation_trust_root`. Centralized verification/status reads use `get_anchor_for_verification` (G8 attested). Participant/service-registry reads are not yet attested; they require a pinned/authenticated chain-owner transport (R2/R3). |
 | T5 | Add an attestation/dependency version matrix | Pin one did-sdk base line; `keyvault-core` ships as an internal module, not a separate pin. Re-export `did_sdk` and `did_sdk::keyvault_core` for chain-owner consumers. |
 | T6 | Gateway proxy semantics (no new chain-sdk method required) | `chain-sdk` remains the service-side access layer embedded by the gateway; user-side did-sdk reaches chain-derived data only via the gateway. Document that the gateway is not the anchor authority. |
 | T7 | Domain-scoped anchor subject (G9, owner decision = A) | Add `AnchorSubject` JSON `{"kind":"Email","value":"..."}` or `{"kind":"Domain","value":"..."}` and optional `AnchorRecord.subject`; add scoped create path. For EmailBinding/KeyEncryption require email subject; DomainControl require domain subject; chain-owner checks the subject domain against the issuer's `authorized_domains` (empty = no scoped domain permission) and returns 403 `DOMAIN_NOT_AUTHORIZED`. Subject is issuer-declared; chain-owner does not parse the mail preimage (residual issuer trust is explicit). Scoped create API: `create_anchor_with_options(anchor_type, payload_hash, valid_until, AnchorCreateOptions { subject, public_payload })`; the legacy `create_anchor` delegates with defaults until callers move. |
@@ -1052,7 +1092,14 @@ impl ServiceIdentityManager {
         service_dids: Arc<did_sdk::SelfIdentityManager>,
         issuer_dids: Arc<did_sdk::SelfIdentityManager>,
         registry: Arc<dyn ServiceIdentityRegistry>,
-    ) -> Self;
+    ) -> Result<Self, ChainSdkError>;
+
+    pub async fn from_vault(
+        vault: Arc<did_sdk::keyvault_core::KeyVault>,
+        service_state: Arc<dyn did_sdk::SelfIdentityStateStore>,
+        issuer_state: Arc<dyn did_sdk::SelfIdentityStateStore>,
+        registry: Arc<dyn ServiceIdentityRegistry>,
+    ) -> Result<Arc<Self>, ChainSdkError>;
 
     pub async fn service_identity(&self, service_id: &str)
         -> Result<ServiceIdentity, ChainSdkError>;
@@ -1070,6 +1117,8 @@ impl ServiceIdentityManager {
         -> Result<did_sdk::SelfIdentity, ChainSdkError>;
     pub async fn generate_local_issuer_did(&self, label: Option<&str>)
         -> Result<did_sdk::SelfIdentity, ChainSdkError>;
+    pub async fn local_bindings(&self, self_id: &str)
+        -> Result<Vec<did_sdk::SelfIdentityBindingView>, ChainSdkError>;
 }
 
 #[async_trait]

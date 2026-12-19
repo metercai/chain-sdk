@@ -7,8 +7,10 @@
 //! - `resolve_did`（链上记录）由 `chain-sdk` 的三后端实现，**不**委托 did-sdk；
 //! - `resolve_did_key` 用 `keyvault-core` 离线解码。
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use did_sdk::keyvault_core::{KeyVault, MemoryKeystore};
@@ -94,23 +96,56 @@ pub(crate) fn map_did_err(error: did_sdk::DidSdkError) -> ChainSdkError {
 /// their own did-sdk instances (for example for VC verification).
 pub struct ChainDidWebResolver {
     http: reqwest::Client,
+    cache: RwLock<HashMap<String, CachedDidWebDocument>>,
+    cache_ttl: Duration,
 }
 
 const DID_WEB_TIMEOUT: Duration = Duration::from_secs(10);
 const DID_WEB_MAX_BODY_BYTES: usize = 1024 * 1024;
+const DID_WEB_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_DID_WEB_CACHE_ENTRIES: usize = 256;
+
+struct CachedDidWebDocument {
+    document: did_sdk::DidDocument,
+    inserted: Instant,
+}
 
 impl ChainDidWebResolver {
-    /// Build a resolver with a 10 second timeout and no redirect following.
+    /// Build a resolver with a 10 second timeout, no redirects, no outbound
+    /// proxy, and the default 60 second DID-document cache.
     pub fn new() -> Result<Self, ChainSdkError> {
+        Self::with_cache_ttl(DID_WEB_CACHE_TTL)
+    }
+
+    /// Build a resolver with an explicit DID-document cache TTL. Zero disables
+    /// the cross-request cache.
+    pub fn with_cache_ttl(cache_ttl: Duration) -> Result<Self, ChainSdkError> {
         let http = reqwest::Client::builder()
             .timeout(DID_WEB_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(SafeDidWebDns))
             .build()
             .map_err(|error| ChainSdkError::ConfigError(format!("build DID resolver: {error}")))?;
-        Ok(Self { http })
+        Ok(Self {
+            http,
+            cache: RwLock::new(HashMap::new()),
+            cache_ttl,
+        })
     }
 
     async fn fetch(&self, did: &str) -> Result<did_sdk::DidDocument, DidSdkError> {
+        if self.cache_ttl > Duration::ZERO {
+            let cache = self
+                .cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = cache.get(did) {
+                if entry.inserted.elapsed() < self.cache_ttl {
+                    return Ok(entry.document.clone());
+                }
+            }
+        }
         let url = did_web_url(did)?;
         let response =
             self.http.get(&url).send().await.map_err(|error| {
@@ -144,8 +179,34 @@ impl ChainDidWebResolver {
             }
             body.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&body)
-            .map_err(|error| DidSdkError::DidResolutionFailed(format!("parse {url}: {error}")))
+        let document: did_sdk::DidDocument = serde_json::from_slice(&body)
+            .map_err(|error| DidSdkError::DidResolutionFailed(format!("parse {url}: {error}")))?;
+        if self.cache_ttl > Duration::ZERO {
+            let mut cache = self
+                .cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !cache.contains_key(did) && cache.len() >= MAX_DID_WEB_CACHE_ENTRIES {
+                cache.retain(|_, entry| entry.inserted.elapsed() < self.cache_ttl);
+                if cache.len() >= MAX_DID_WEB_CACHE_ENTRIES {
+                    if let Some(oldest) = cache
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.inserted)
+                        .map(|(key, _)| key.clone())
+                    {
+                        cache.remove(&oldest);
+                    }
+                }
+            }
+            cache.insert(
+                did.to_string(),
+                CachedDidWebDocument {
+                    document: document.clone(),
+                    inserted: Instant::now(),
+                },
+            );
+        }
+        Ok(document)
     }
 }
 
@@ -304,23 +365,73 @@ fn is_private_did_web_host(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(normalized.as_str());
-    match literal.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => {
-            ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-        }
-        Ok(std::net::IpAddr::V6(ip)) => {
+    literal.parse::<IpAddr>().is_ok_and(ip_is_private)
+}
+
+fn ip_is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ipv4_is_private(ip),
+        IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return ipv4_is_private(mapped);
+            }
             let first = ip.segments()[0];
             ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_multicast()
                 || (first & 0xfe00) == 0xfc00
                 || (first & 0xffc0) == 0xfe80
+                || (first & 0xffc0) == 0xfec0
+                || (first == 0x2001 && ip.segments()[1] == 0x0db8)
+                || (first == 0x0064 && ip.segments()[1] == 0xff9b)
+                || first == 0x2002
+                || (first == 0x2001 && ip.segments()[1] == 0x0000)
+                || ip.to_ipv4().is_some_and(ipv4_is_private)
         }
-        Err(_) => false,
+    }
+}
+
+fn ipv4_is_private(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || octets[0] == 0
+        || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+        || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        || octets[0] >= 240
+}
+
+/// Filters private/link-local DNS results, preventing did:web hosts that
+/// resolve into the local network after the literal-host validation.
+struct SafeDidWebDns;
+
+impl reqwest::dns::Resolve for SafeDidWebDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?
+                .filter(|address| !ip_is_private(address.ip()))
+                .collect();
+            if addresses.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "did:web host resolves only to private/link-local addresses",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -341,5 +452,41 @@ fn convert_document(document: did_sdk::DidDocument) -> DidDocument {
                     .unwrap_or_default(),
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn private_ip_predicate_covers_mapped_and_special_ranges() {
+        for address in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "100.64.0.1",
+            "169.254.1.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "fc00::1",
+            "fe80::1",
+        ] {
+            assert!(
+                ip_is_private(address.parse().unwrap()),
+                "{address} must be treated as private"
+            );
+        }
+        for address in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(
+                !ip_is_private(address.parse().unwrap()),
+                "{address} must remain allowed"
+            );
+        }
+        assert!(did_web_url("did:web:127.0.0.1").is_err());
+        assert!(did_web_url("did:web:[%3A%3Affff%3A127.0.0.1]").is_err());
     }
 }

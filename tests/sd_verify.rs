@@ -298,7 +298,7 @@ async fn tampered_credential_is_rejected() {
         .verify_sd_presentation(&presentation, &expected())
         .await
         .unwrap_err();
-    assert!(matches!(error, ChainSdkError::InvalidArgument(_)));
+    assert!(matches!(error, ChainSdkError::VerificationFailed(_)));
 }
 
 #[tokio::test]

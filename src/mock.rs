@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use async_lock::RwLock;
+use async_lock::{Mutex, RwLock};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -141,6 +141,7 @@ pub struct MockChainSdk {
     failures: RwLock<Vec<FailureRule>>,
     unavailable: AtomicBool,
     persistence_path: Option<PathBuf>,
+    persist_lock: Arc<Mutex<()>>,
     subscribers: Arc<SubscriptionTable>,
 }
 
@@ -173,6 +174,7 @@ impl MockChainSdk {
             state,
             failures: RwLock::new(Vec::new()),
             unavailable: AtomicBool::new(false),
+            persist_lock: Arc::new(Mutex::new(())),
             subscribers: Arc::new(SubscriptionTable::new()),
         }
     }
@@ -214,6 +216,7 @@ impl MockChainSdk {
         let Some(path) = &self.persistence_path else {
             return Ok(());
         };
+        let _persist_guard = self.persist_lock.lock().await;
         let state = self.state.read().await.clone();
         let bytes = serde_json::to_vec_pretty(&state).map_err(|error| {
             ChainSdkError::ChainUnavailable(format!("serialize mock state: {error}"))
@@ -338,7 +341,7 @@ impl RoleGate for MockChainSdk {
 #[async_trait]
 impl ChainSdk for MockChainSdk {
     fn participant_did(&self) -> &str {
-        &self.core.config.participant.controller_did
+        self.core.participant_did()
     }
 
     fn capabilities(&self) -> crate::config::Capabilities {
@@ -372,6 +375,17 @@ impl ChainSdk for MockChainSdk {
             .get(anchor_id)
             .cloned()
             .ok_or_else(|| ChainSdkError::AnchorNotFound(anchor_id.to_string()))
+    }
+
+    async fn get_anchor_fresh(&self, anchor_id: &str) -> Result<AnchorRecord, ChainSdkError> {
+        self.get_anchor(anchor_id).await
+    }
+
+    async fn get_anchor_for_verification(
+        &self,
+        anchor_id: &str,
+    ) -> Result<AnchorRecord, ChainSdkError> {
+        self.get_anchor(anchor_id).await
     }
 
     async fn list_anchors(
@@ -542,6 +556,11 @@ impl ChainSdk for MockChainSdk {
     ) -> Result<String, ChainSdkError> {
         self.ensure_issuer()?;
         self.check_failure("create_anchor").await?;
+        if payload_hash.trim().is_empty() {
+            return Err(ChainSdkError::InvalidArgument(
+                "payload_hash cannot be empty".into(),
+            ));
+        }
         let subject = options.subject.clone();
         let public_payload = options.public_payload.clone();
 
@@ -556,7 +575,7 @@ impl ChainSdk for MockChainSdk {
                 anchor_id: anchor_id.clone(),
                 anchor_type: anchor_type.clone(),
                 submitter_id: self.self_participant_id(),
-                issuer_did: self.core.config.participant.controller_did.clone(),
+                issuer_did: self.core.participant_did().to_string(),
                 delegated_by_did: None,
                 payload_hash: payload_hash.to_string(),
                 revoked: false,
@@ -748,6 +767,7 @@ impl ChainSdk for MockChainSdk {
         }
 
         self.persist().await?;
+        self.core.set_self_controller_did(new_controller_did);
         self.emit_event(
             "ParticipantUpdated",
             None,

@@ -4,7 +4,7 @@
 **did-sdk 0.5 的服务侧超集**。在 did-sdk 的 DID 方法/VC 钱包/SD/校验之上，增加 `did:web`、
 参与方/发行方签名、服务侧 VC 签发编排、锚定读写、链上 DID 解析、断言签名与事件订阅。
 
-> **当前状态：chain-sdk `0.4.0-rc.1`（R1 pre-release；did-sdk 0.5 pre-release `d75c5fe` 基础 SDK + 服务侧超集）；无最终 tag。**
+> **当前状态：chain-sdk `0.4.0-rc.2`（R1 pre-release；did-sdk 0.5 pre-release `d75c5fe` 基础 SDK + 服务侧超集）；无最终 tag。**
 > Mock 和 Centralized 是已实现后端；Substrate `Chain` 后端不在本预发布中（保留配置字段）。
 > 直接升级：不保留旧 did-sdk/chain-sdk 兼容层；SD 使用 did-sdk SD v2（`sha-256-v2`）。
 >
@@ -164,15 +164,16 @@ VC body、SD v2 和 issuer proof 机制由 did-sdk 提供。参与方签名私�
 | 环境变量 | 覆盖项 |
 |---|---|
 | `CHAIN_SDK_HOME` / `CHAIN_SDK_CONFIG_FILE` | 根目录 / 配置路径 |
-| `CHAIN_SDK_MODE` | `mock` / `centralized` / `chain` |
-| `CHAIN_SDK_ROLE` | `verifier` / `issuer`（`app` 为别名） |
+| `CHAIN_SDK_MODE` | `mock` / `centralized` |
+| `CHAIN_SDK_ROLE` | `verifier` / `issuer`（不保留 `app` 别名） |
 | `CHAIN_SDK_PARTICIPANT_ID` | `participant_id` |
 | `CHAIN_SDK_CONTROLLER_DID` | `participant.controller_did` |
 | `CHAIN_KEYSTORE_PASSWORD` | 密钥库密码（仅 Issuer） |
 | `CHAIN_SDK_KEYVAULT_SCHEME` / `_PATH` / `_PASSWORD_FILE` | KeyVault 配置 |
 | `CHAIN_SDK_OPERATOR_KEY_ID` / `_PARTICIPANT_DID_KEY_ID` | 两类密钥的 `KeyId` |
-| `CHAIN_SDK_VC_WALLET` / `_ISSUER_SIGNING` | 能力开关 |
-| `CHAIN_SDK_CENTRALIZED_ENDPOINT` / `_CHAIN_ENDPOINT` | 端点 |
+| `CHAIN_SDK_VC_WALLET` / `_DID_RESOLUTION` / `_ISSUER_SIGNING` | 能力开关 |
+| `CHAIN_SDK_ATTESTATION_TRUST_ROOT` | G8 验证信任根（Centralized 验证需要） |
+| `CHAIN_SDK_CENTRALIZED_ENDPOINT` | 端点（`_CHAIN_ENDPOINT` 为保留项） |
 | `CHAIN_SDK_REQUIRE_FINALIZED` / `_CACHE_TTL_SECS` | 行为 |
 | `CHAIN_SDK_DID_VC_STORAGE_PATH` | `did-sdk` 的 VC 存储目录 |
 
@@ -194,7 +195,7 @@ VC body、SD v2 和 issuer proof 机制由 did-sdk 提供。参与方签名私�
 |---|---|
 | `build_key_vault(&cfg)` | 按配置只打开一次 `KeyVault` |
 | `build_chain_sdk_with_vault(&cfg, vault)` | 用注入的 vault 构造 `Arc<dyn ChainSdk>` |
-| `build_{mock,centralized,chain_mode}_*_with_vault` | 具体后端变体 |
+| `build_{mock,centralized}_*_with_vault` | 具体后端变体 |
 | `MockStateHandle::{new,snapshot,update}` | 共享 `Arc<RwLock<MockState>>` |
 | `MockChainSdk::{state_handle,persist}` | 取得共享句柄 / 显式持久化 |
 | `build_mock_chain_sdk_with_state_handle[_and_vault]` | 共享状态的 Mock 构造 |
@@ -252,7 +253,7 @@ cargo run --locked --example mini_cli
 chain-sdk/
 ├── Cargo.toml / rust-toolchain.toml / .gitignore / README.md / LICENSE
 ├── src/
-│   ├── lib.rs            # ChainSdk trait（17 方法）+ SdkCore
+│   ├── lib.rs            # ChainSdk trait + SdkCore
 │   ├── config.rs         # 配置解析（TOML / env / overrides / 密码链）
 │   ├── types.rs          # 数据模型
 │   ├── error.rs          # ChainSdkError + map_vault_err
@@ -307,7 +308,15 @@ SD v2 哈希公式、字段/类型边界与 `_sd_alg = "sha-256-v2"` 由 did-sdk
 - 写请求体签名覆盖 `op + canonical JSON`，通过 `x-chain-*` 头传递；canonical 实现已公开
   (`chain_sdk::canonical_json`)，服务端可逐字节复现；
 - `UserRejected` 从 `KeyVaultError::UserRejected` 1:1 透传，不做字符串比较；
-- 验证方不因 `did-sdk` 的锚定预览结果做验证决策（R1 修订）。
+- Centralized 验证路径使用 G8 attested anchor（fresh random nonce）；未配置
+  `attestation_trust_root` 时 fail closed。仍需信任 chain-sdk 到 chain-owner 的
+  participant/service-registry 读取通道；非 loopback 的 Centralized 端点必须是 HTTPS。
+  chain-owner 尚未提供 participant/service 的 G8 式 attestation，此边界列为 R2/R3 项。
+- SD 验证 profile 限制 8 个 credential、每个 credential 最多 8 个 credentialStatus
+  entry（全 VP 合计最多 32 个 status anchor）；读取响应有 16 MiB body cap，anchor cache
+  有 1024 条上限。
+- `did:web` 解析拒绝 localhost/私网/链路本地/保留地址（含 IPv4-mapped IPv6）及解析到这些
+  地址的 DNS 结果，禁用重定向/环境代理并限制 body 大小；成功文档缓存 60s（256 条）。
 
 ---
 

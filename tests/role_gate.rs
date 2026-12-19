@@ -173,6 +173,15 @@ async fn issuer_updates_own_controller_did_and_index() {
             .unwrap()
             .is_none()
     );
+    assert_eq!(sdk.participant_did(), "did:web:new.example.com");
+    let anchor_id = sdk
+        .create_anchor(AnchorType::EmailBinding, "blake2b:rotated", 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        sdk.get_anchor(&anchor_id).await.unwrap().issuer_did,
+        "did:web:new.example.com"
+    );
 
     // 不能抢占其他参与方的 DID。
     let error = sdk

@@ -1,6 +1,6 @@
 [package]
 name = "chain-sdk"
-version = "0.4.0-rc.1"
+version = "0.4.0-rc.2"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -17,7 +17,7 @@ members = ["."]
 default-members = ["."]
 
 [workspace.package]
-version = "0.4.0-rc.1"
+version = "0.4.0-rc.2"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -47,7 +47,7 @@ base64 = "0.22"
 bs58 = "0.5"
 getrandom = "0.4"
 
-tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "fs", "time"] }
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "fs", "net", "time"] }
 # musl 静态：必须 rustls（纯 Rust TLS），禁止 native-tls / openssl。
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = [

@@ -16,7 +16,7 @@
 //!   built by `did_sdk::DidSdk::issue_service_vc`; chain-sdk supplies the
 //!   issuer signer, anchor provider and host confirmation policy.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::did_adapter::DidPort;
-use crate::types::{AnchorCreateOptions, AnchorType};
+use crate::types::{AnchorCreateOptions, AnchorRecord, AnchorType, ParticipantRecord};
 use crate::{ChainSdk, ChainSdkError};
 
 /// Re-export of `did_sdk::Disclosure` (`[salt, name, value]`).
@@ -39,6 +39,10 @@ pub type SdPresentation = did_sdk::VerifiablePresentation;
 
 /// `_sd_alg` value supported by this crate; the source of truth is did-sdk.
 pub const SD_ALG: &str = did_sdk::sd::SD_ALG;
+
+const MAX_SD_CREDENTIALS: usize = 8;
+const MAX_STATUS_ENTRIES: usize = 8;
+const MAX_TOTAL_STATUS_ANCHORS: usize = 32;
 
 /// Issuance request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,7 +157,7 @@ pub fn vc_signing_input(
         .types
         .last()
         .map(String::as_str)
-        .unwrap_or("VerifiableCredential");
+        .unwrap_or("SelfAssertedCredential");
     Ok(issued_vc_v1(
         &credential.issuer,
         subject,
@@ -250,6 +254,13 @@ impl IssuanceContext {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
+    }
+
+    fn peek_anchor(&self) -> Option<String> {
+        self.anchor_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 
@@ -390,6 +401,11 @@ pub(crate) async fn issue<C: ChainSdk + 'static>(
             "vc_wallet capability is disabled".into(),
         ));
     }
+    if !sdk.capabilities().issuer_signing {
+        return Err(ChainSdkError::SignerUnavailable(
+            "issuer_signing capability is disabled".into(),
+        ));
+    }
     let issuer = sdk.participant_did().to_string();
     if issuer.trim().is_empty() {
         return Err(ChainSdkError::ConfigError(
@@ -404,10 +420,15 @@ pub(crate) async fn issue<C: ChainSdk + 'static>(
 
     let mut subject = Map::new();
     subject.insert("id".into(), Value::String(request.subject_did.clone()));
-    for (key, value) in &request.mandatory_claims {
-        if key != "id" && key != "_sd" && key != "_sd_alg" {
-            subject.insert(key.clone(), value.clone());
+    for reserved in ["id", "_sd", "_sd_alg"] {
+        if request.mandatory_claims.contains_key(reserved) {
+            return Err(ChainSdkError::InvalidArgument(format!(
+                "reserved claim cannot be mandatory: {reserved}"
+            )));
         }
+    }
+    for (key, value) in &request.mandatory_claims {
+        subject.insert(key.clone(), value.clone());
     }
 
     if request.disclosable_claims.is_empty() {
@@ -474,28 +495,33 @@ pub(crate) async fn issue<C: ChainSdk + 'static>(
             anchor_id,
             anchor_payload_hash,
         }) => {
+            let anchor_id = anchor_id.ok_or_else(|| {
+                ChainSdkError::SigningFailed("did-sdk did not return the anchor id".into())
+            })?;
+            let payload_hash = anchor_payload_hash.ok_or_else(|| {
+                ChainSdkError::SigningFailed(
+                    "did-sdk did not return the anchor payload hash".into(),
+                )
+            })?;
             cleanup.disarm();
             Ok(SdIssuedCredential {
                 credential,
                 disclosures,
-                anchor_id: anchor_id.ok_or_else(|| {
-                    ChainSdkError::SigningFailed("did-sdk did not return the anchor id".into())
-                })?,
-                payload_hash: anchor_payload_hash.ok_or_else(|| {
-                    ChainSdkError::SigningFailed(
-                        "did-sdk did not return the anchor payload hash".into(),
-                    )
-                })?,
+                anchor_id,
+                payload_hash,
             })
         }
         Err(error) => {
-            if let Some(anchor_id) = context.take_anchor() {
+            if let Some(anchor_id) = context.peek_anchor() {
                 if let Err(cleanup_error) = sdk.revoke_anchor(&anchor_id).await {
                     tracing::warn!(
                         anchor_id = %anchor_id,
                         %cleanup_error,
                         "failed to revoke anchor after did-sdk issuance failure"
                     );
+                } else {
+                    // The guard would otherwise repeat the revocation on drop.
+                    cleanup.disarm();
                 }
             }
             if let Some(source_error) = context.take_error() {
@@ -517,6 +543,11 @@ pub(crate) async fn verify<C: ChainSdk + ?Sized>(
     if !sdk.capabilities().vc_wallet {
         return Err(ChainSdkError::Unsupported(
             "vc_wallet capability is disabled".into(),
+        ));
+    }
+    if !sdk.capabilities().did_resolution {
+        return Err(ChainSdkError::Unsupported(
+            "did_resolution capability is disabled".into(),
         ));
     }
     if presentation.challenge != expected.challenge {
@@ -544,22 +575,20 @@ pub(crate) async fn verify<C: ChainSdk + ?Sized>(
             "VP has no credential".into(),
         ));
     }
+    if presentation.verifiable_credential.len() > MAX_SD_CREDENTIALS {
+        return Err(ChainSdkError::InvalidArgument(format!(
+            "SD presentation has more than {MAX_SD_CREDENTIALS} credentials"
+        )));
+    }
 
     // holder signature + challenge + VC signatures + disclosure hashes
     let outcome = did.verify_vp(presentation, &expected.challenge).await?;
     if !outcome.verified {
-        let reason = outcome
-            .reason
-            .map(|reason| {
-                serde_json::to_value(reason)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| format!("{reason:?}"))
-            })
-            .unwrap_or_else(|| "unknown".into());
-        return Err(ChainSdkError::InvalidArgument(format!(
-            "VP verification failed: {reason}"
-        )));
+        return Err(ChainSdkError::VerificationFailed(
+            outcome
+                .reason
+                .unwrap_or(did_sdk::VerificationReason::CredentialInvalid),
+        ));
     }
 
     // The holder proof authenticates the presenter, not that the presenter owns
@@ -590,7 +619,19 @@ pub(crate) async fn verify<C: ChainSdk + ?Sized>(
     let mut credential_anchor_ids = Vec::with_capacity(presentation.verifiable_credential.len());
     let mut credential_disclosures = Vec::with_capacity(presentation.verifiable_credential.len());
     let mut disclosed = BTreeMap::new();
+    let mut anchor_cache: HashMap<String, AnchorRecord> = HashMap::new();
+    let mut participant_cache: HashMap<String, ParticipantRecord> = HashMap::new();
+    let mut total_status_anchors = 0usize;
     for (index, credential) in presentation.verifiable_credential.iter().enumerate() {
+        if let Some(status) = credential.credential_status.as_ref() {
+            total_status_anchors = total_status_anchors
+                .saturating_add(status_anchor_ids(status).map_or(0, |ids| ids.len()));
+            if total_status_anchors > MAX_TOTAL_STATUS_ANCHORS {
+                return Err(ChainSdkError::InvalidArgument(format!(
+                    "SD presentation exceeds {MAX_TOTAL_STATUS_ANCHORS} credentialStatus anchors"
+                )));
+            }
+        }
         let id = credential
             .anchor_id
             .clone()
@@ -599,7 +640,13 @@ pub(crate) async fn verify<C: ChainSdk + ?Sized>(
             anchor_id = Some(id.clone());
         }
         credential_anchor_ids.push(id.clone());
-        let anchor = sdk.get_anchor_fresh(&id).await?;
+        let anchor = if let Some(anchor) = anchor_cache.get(&id) {
+            anchor.clone()
+        } else {
+            let anchor = sdk.get_anchor_for_verification(&id).await?;
+            anchor_cache.insert(id.clone(), anchor.clone());
+            anchor
+        };
         if anchor.revoked {
             return Err(ChainSdkError::AnchorRevoked(id));
         }
@@ -618,10 +665,22 @@ pub(crate) async fn verify<C: ChainSdk + ?Sized>(
                 anchor.issuer_did, credential.issuer
             )));
         }
-        let participant = sdk
-            .get_participant_by_did(&credential.issuer)
-            .await?
-            .ok_or_else(|| ChainSdkError::ParticipantDidNotFound(credential.issuer.clone()))?;
+        let participant = if let Some(participant) = participant_cache.get(&credential.issuer) {
+            participant.clone()
+        } else {
+            let participant = sdk
+                .get_participant_by_did(&credential.issuer)
+                .await?
+                .ok_or_else(|| ChainSdkError::ParticipantDidNotFound(credential.issuer.clone()))?;
+            participant_cache.insert(credential.issuer.clone(), participant.clone());
+            participant
+        };
+        if participant.controller_did != credential.issuer {
+            return Err(ChainSdkError::InvalidArgument(format!(
+                "participant {} controller {} does not match VC issuer {}",
+                participant.participant_id, participant.controller_did, credential.issuer
+            )));
+        }
         if !participant.active {
             return Err(ChainSdkError::ParticipantInactive(
                 participant.participant_id,
@@ -699,33 +758,13 @@ pub(crate) async fn check_credential_status<C: ChainSdk + ?Sized>(
     let Some(status) = vc.credential_status.as_ref() else {
         return Ok(None);
     };
-    let status_objects: Vec<&Value> = match status {
-        Value::Array(items) if items.len() <= 64 => items.iter().collect(),
-        Value::Object(_) => vec![status],
-        _ => return Ok(Some(CredentialStatus::Unknown)),
+    let Some(anchor_ids) = status_anchor_ids(status) else {
+        return Ok(Some(CredentialStatus::Unknown));
     };
-    if status_objects.is_empty() {
-        return Ok(Some(CredentialStatus::Unknown));
-    }
-    let mut anchor_ids = BTreeSet::new();
-    for object in status_objects {
-        let Some(anchor_id) = object
-            .get("anchorId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|anchor_id| !anchor_id.is_empty())
-        else {
-            return Ok(Some(CredentialStatus::Unknown));
-        };
-        anchor_ids.insert(anchor_id.to_string());
-    }
-    if anchor_ids.is_empty() {
-        return Ok(Some(CredentialStatus::Unknown));
-    }
 
     let mut all_valid = true;
     for anchor_id in anchor_ids {
-        match sdk.get_anchor_fresh(&anchor_id).await {
+        match sdk.get_anchor_for_verification(&anchor_id).await {
             Ok(anchor) => {
                 if anchor.revoked {
                     return Ok(Some(CredentialStatus::Revoked));
@@ -749,6 +788,27 @@ pub(crate) async fn check_credential_status<C: ChainSdk + ?Sized>(
     } else {
         CredentialStatus::Unknown
     }))
+}
+
+fn status_anchor_ids(status: &Value) -> Option<Vec<String>> {
+    let status_objects: Vec<&Value> = match status {
+        Value::Array(items) if items.len() <= MAX_STATUS_ENTRIES => items.iter().collect(),
+        Value::Object(_) => vec![status],
+        _ => return None,
+    };
+    if status_objects.is_empty() {
+        return None;
+    }
+    let mut anchor_ids = BTreeSet::new();
+    for object in status_objects {
+        let anchor_id = object
+            .get("anchorId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|anchor_id| !anchor_id.is_empty())?;
+        anchor_ids.insert(anchor_id.to_string());
+    }
+    (!anchor_ids.is_empty()).then(|| anchor_ids.into_iter().collect())
 }
 
 #[async_trait]

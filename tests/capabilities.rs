@@ -123,6 +123,28 @@ async fn vc_wallet_capability_gates_service_issuance() {
 }
 
 #[tokio::test]
+async fn disabled_issuer_signing_fails_before_anchor_side_effects() {
+    let mut cfg = config(SdkRole::Issuer);
+    cfg.capabilities.issuer_signing = false;
+    let sdk = build_chain_sdk(&cfg).unwrap();
+    let before = sdk.list_anchors(None, None).await.unwrap().len();
+    let request = SdIssueRequest {
+        credential_type: "IDCardVC".into(),
+        subject_did: "did:key:zHolder".into(),
+        mandatory_claims: Default::default(),
+        disclosable_claims: vec![("name".into(), serde_json::json!("Alice"))],
+        anchor_type: AnchorType::IssuedVc,
+        valid_until: 0,
+        anchor_options: Default::default(),
+        expiration_date: None,
+        credential_status: None,
+    };
+    let error = sdk.clone().issue_sd_credential(request).await.unwrap_err();
+    assert!(matches!(error, ChainSdkError::SignerUnavailable(_)));
+    assert_eq!(sdk.list_anchors(None, None).await.unwrap().len(), before);
+}
+
+#[tokio::test]
 async fn did_resolution_capability_gates_resolvers() {
     let mut cfg = config(SdkRole::Verifier);
     cfg.capabilities.did_resolution = false;
@@ -130,4 +152,14 @@ async fn did_resolution_capability_gates_resolvers() {
     let did = did_sdk::keyvault_core::crypto::encode_did_key(&[7u8; 32]);
     let error = sdk.resolve_did_key(&did).unwrap_err();
     assert!(matches!(error, ChainSdkError::Unsupported(_)));
+}
+
+#[tokio::test]
+async fn preflight_rejects_centralized_verification_without_trust_root() {
+    let mut cfg = config(SdkRole::Verifier);
+    cfg.mode = ChainSdkMode::Centralized;
+    cfg.centralized_endpoint = "http://127.0.0.1:8080".into();
+    let sdk = build_chain_sdk(&cfg).unwrap();
+    let error = sdk.preflight().await.unwrap_err();
+    assert!(matches!(error, ChainSdkError::ConfigError(_)));
 }

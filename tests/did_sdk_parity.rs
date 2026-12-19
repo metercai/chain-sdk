@@ -54,6 +54,19 @@ fn vc_signing_input_matches_did_sdk_hash() {
 }
 
 #[test]
+fn vc_signing_input_empty_types_matches_did_sdk_default() {
+    let mut vc = credential();
+    vc.types.clear();
+    let expected = did_sdk::keyvault_core::signing_input::issued_vc_v1(
+        &vc.issuer,
+        "did:key:zHolder",
+        "SelfAssertedCredential",
+        &did_sdk::vc_hash_without_proof(&vc).unwrap(),
+    );
+    assert_eq!(vc_signing_input(&vc).unwrap(), expected);
+}
+
+#[test]
 fn vp_signing_input_matches_did_sdk_hashes() {
     let vc = credential();
     let disclosures = vec![SdDisclosure {

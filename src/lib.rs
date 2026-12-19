@@ -67,7 +67,10 @@ pub use did::{resolve_did_key, verify_did_key_signature, verify_ed25519};
 pub use did_adapter::ChainDidWebResolver;
 pub use did_sdk;
 pub use did_sdk::keyvault_core;
-pub use did_sdk::{CredentialStatus, RequestHandler, VerifiableCredential, VerifiablePresentation};
+pub use did_sdk::{
+    CredentialStatus, RequestHandler, VerifiableCredential, VerifiablePresentation,
+    VerificationReason,
+};
 pub use error::ChainSdkError;
 pub use events::{EventData, Unsubscribe};
 pub use mock::{FailureRule, MockChainSdk, MockState, MockStateHandle};
@@ -104,9 +107,33 @@ pub(crate) struct SdkCore {
     pub(crate) role: SdkRole,
     /// 两类密钥（仅 Issuer）。
     pub(crate) keys: Option<crate::keys::LoadedKeys>,
+    /// Self controller DID after a local rotation; the config snapshot is immutable.
+    participant_did_override: std::sync::RwLock<Option<&'static str>>,
 }
 
 impl SdkCore {
+    pub(crate) fn participant_did(&self) -> &str {
+        let guard = self
+            .participant_did_override
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(did) = *guard {
+            did
+        } else {
+            &self.config.participant.controller_did
+        }
+    }
+
+    pub(crate) fn set_self_controller_did(&self, did: &str) {
+        // Self-rotation is rare and the public `&str` accessor requires a
+        // stable address; leaking the new DID keeps the existing trait shape.
+        let leaked: &'static str = Box::leak(did.to_owned().into_boxed_str());
+        *self
+            .participant_did_override
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(leaked);
+    }
+
     pub(crate) fn require_did_resolution(&self) -> Result<(), ChainSdkError> {
         if self.config.capabilities.did_resolution {
             Ok(())
@@ -126,6 +153,14 @@ impl SdkCore {
 
     /// Load both configured issuer keys without signing anything.
     pub(crate) async fn preflight_keys(&self) -> Result<(), ChainSdkError> {
+        if self.config.mode == crate::config::ChainSdkMode::Centralized
+            && self.config.capabilities.vc_wallet
+            && self.config.attestation_trust_root.is_none()
+        {
+            return Err(ChainSdkError::ConfigError(
+                "centralized vc-wallet verification requires attestation_trust_root".into(),
+            ));
+        }
         if self.role != SdkRole::Issuer {
             return Ok(());
         }
@@ -218,13 +253,20 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
     /// 按 `anchor_id` 查询锚定记录。
     async fn get_anchor(&self, anchor_id: &str) -> Result<AnchorRecord, ChainSdkError>;
 
-    /// 绕过缓存读取当前锚定记录，供状态/签名验证路径使用。
+    /// 绕过缓存读取当前锚定记录。
     ///
-    /// 默认回退到 `get_anchor`；支持缓存的实现必须覆盖，以免外部撤销在
-    /// TTL 内仍被验证为有效。
-    async fn get_anchor_fresh(&self, anchor_id: &str) -> Result<AnchorRecord, ChainSdkError> {
-        self.get_anchor(anchor_id).await
-    }
+    /// 每个后端必须显式实现，避免缓存实现在验证路径上意外复用 TTL 数据。
+    async fn get_anchor_fresh(&self, anchor_id: &str) -> Result<AnchorRecord, ChainSdkError>;
+
+    /// Authenticated anchor read used by verification/status decisions.
+    ///
+    /// Implementations must not use an unsigned/unauthorised read for a
+    /// security decision. Mock may return its in-process trusted state;
+    /// Centralized must use the G8 attested path.
+    async fn get_anchor_for_verification(
+        &self,
+        anchor_id: &str,
+    ) -> Result<AnchorRecord, ChainSdkError>;
 
     /// G8：按 `anchor_id` 获取带 nonce 的 chain-owner attestation。
     async fn get_anchor_attested(

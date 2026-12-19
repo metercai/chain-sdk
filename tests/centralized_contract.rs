@@ -12,7 +12,43 @@ use chain_sdk::config::{
 use chain_sdk::{AnchorType, ChainRole, ChainSdk, ChainSdkError, ServiceIdentityRegistry};
 use serde_json::json;
 use wiremock::matchers::{method, path, query_param};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+struct DynamicAttested {
+    seed: [u8; 32],
+    signer: String,
+    anchor_json: String,
+}
+
+impl Respond for DynamicAttested {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let nonce = request
+            .url
+            .query_pairs()
+            .find(|(name, _)| name == "nonce")
+            .map(|(_, value)| value.into_owned())
+            .expect("nonce query parameter");
+        let attested_at = 1_700_000_000u64;
+        let input = format!(
+            "AnchorAttestation-v1\n{nonce}\n{attested_at}\n{}",
+            self.anchor_json
+        );
+        let signature = hex::encode(did_sdk::keyvault_core::crypto::ed25519::sign_with_seed(
+            &self.seed,
+            input.as_bytes(),
+        ));
+        ResponseTemplate::new(200).set_body_json(json!({
+            "anchor_json": self.anchor_json,
+            "proof": {
+                "version": 1,
+                "nonce": nonce,
+                "attested_at": attested_at,
+                "signer": self.signer,
+                "signature": signature,
+            }
+        }))
+    }
+}
 
 fn temp_vc_path() -> std::path::PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -229,17 +265,30 @@ async fn subject_anchor_listing_uses_public_projection() {
         .and(path("/anchors"))
         .and(query_param("subject", "alice@example.com"))
         .and(query_param("anchor_type", "KeyEncryption"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
-            "anchor_id": "0xabc",
-            "anchor_type": { "kind": "KeyEncryption" },
-            "issuer_did": "did:web:mail.example.com:issuer",
-            "payload_hash": "blake2b:deadbeef",
-            "revoked": false,
-            "created_at": 1000,
-            "valid_until": 0,
-            "subject": { "kind": "Email", "value": "alice@example.com" },
-            "public_payload": { "enc_pub_b64": "AAAA" }
-        }])))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "anchor_id": "0xabc",
+                "anchor_type": { "kind": "KeyEncryption" },
+                "issuer_did": "did:web:mail.example.com:issuer",
+                "payload_hash": "blake2b:deadbeef",
+                "revoked": false,
+                "created_at": 1000,
+                "valid_until": 0,
+                "subject": { "kind": "Email", "value": "alice@example.com" },
+                "public_payload": { "enc_pub_b64": "AAAA" }
+            },
+            {
+                "anchor_id": "0xdef",
+                "anchor_type": { "kind": "KeyEncryption" },
+                "issuer_did": "did:web:mail.example.com:issuer",
+                "payload_hash": "blake2b:cafe",
+                "revoked": false,
+                "created_at": 1001,
+                "valid_until": 0,
+                "subject": { "kind": "Email", "value": "bob@example.com" },
+                "public_payload": null
+            }
+        ])))
         .mount(&server)
         .await;
 
@@ -273,7 +322,14 @@ async fn attested_anchor_missing_and_service_identity_missing_are_not_found() {
         .mount(&server)
         .await;
 
-    let sdk = build_centralized_chain_sdk(&config(&server, 0)).unwrap();
+    let signer = chain_sdk::keyvault_core::crypto::encode_did_key(
+        &chain_sdk::keyvault_core::crypto::ed25519_dalek::SigningKey::from_bytes(&[0x11; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    let mut cfg = config(&server, 0);
+    cfg.attestation_trust_root = Some(signer);
+    let sdk = build_centralized_chain_sdk(&cfg).unwrap();
     let error = sdk
         .get_anchor_attested("missing", "nonce")
         .await
@@ -337,4 +393,41 @@ async fn attested_anchor_requires_trust_root_and_verifies_when_pinned() {
     let unpinned = build_centralized_chain_sdk(&config(&server, 0)).unwrap();
     let error = unpinned.get_anchor_attested("a1", nonce).await.unwrap_err();
     assert!(matches!(error, ChainSdkError::ConfigError(_)));
+}
+
+#[tokio::test]
+async fn verification_anchor_read_uses_dynamic_attestation() {
+    use chain_sdk::keyvault_core::crypto::{ed25519_dalek::SigningKey, encode_did_key};
+
+    let server = MockServer::start().await;
+    let seed = [0x55u8; 32];
+    let signer = encode_did_key(&SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+    let anchor_json = json!({
+        "anchor_id": "a1",
+        "anchor_type": { "kind": "EmailBinding" },
+        "submitter_id": 4,
+        "issuer_did": "did:web:mail.example.com:issuer",
+        "delegated_by_did": null,
+        "payload_hash": "blake2b:deadbeef",
+        "revoked": false,
+        "created_at": 1000,
+        "valid_until": 0
+    })
+    .to_string();
+    Mock::given(method("GET"))
+        .and(path("/anchors/a1/attested"))
+        .respond_with(DynamicAttested {
+            seed,
+            signer: signer.clone(),
+            anchor_json,
+        })
+        .mount(&server)
+        .await;
+
+    let mut cfg = config(&server, 0);
+    cfg.attestation_trust_root = Some(signer);
+    let sdk = build_centralized_chain_sdk(&cfg).unwrap();
+    let record = sdk.get_anchor_for_verification("a1").await.unwrap();
+    assert_eq!(record.anchor_id, "a1");
+    assert_eq!(record.anchor_type, AnchorType::EmailBinding);
 }
