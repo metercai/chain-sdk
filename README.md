@@ -4,8 +4,10 @@
 **did-sdk 0.5 的服务侧超集**。在 did-sdk 的 DID 方法/VC 钱包/SD/校验之上，增加 `did:web`、
 参与方/发行方签名、服务侧 VC 签发编排、锚定读写、链上 DID 解析、断言签名与事件订阅。
 
-> **当前状态：chain-sdk `0.4.0-rc.10`（R3 收口 RC；did-sdk `0.5.0-rc.2`，commit `707dede` 基础 SDK + 共享 anchor 验证层 + 写请求签名 v2 + did:web resolver 公共入口 + 强制 new-controller proof + root-only domain 治理边界 + CS-2 attested participant/service 读取）；无最终 tag。**
-> Mock 和 Centralized 是已实现后端；Substrate `Chain` 后端不在本预发布中（保留配置字段）。
+> **当前状态：chain-sdk `0.4.0` final（final tag `v0.4.0`；did-sdk `0.5.0` final 基础 SDK + 共享 anchor 验证层 + 写请求签名 v2 + did:web resolver 公共入口 + 强制 new-controller proof + root-only domain 治理边界 + CS-2 attested participant/service 读取）。**
+> Mock 和 Centralized 是已实现后端；Substrate `Chain` 后端不在本版本中（保留配置字段）。
+>
+> **0.4.0 breaking changes:** 写请求使用 v2 签名（method/path/query/op/timestamp/nonce/canonical body）；所有 controller 变更要求 new-controller proof；`authorized_domains` 仅 root 可更新；service-scoped 锚（EmailBinding/KeyEncryption/DomainControl）强制 `service_id`；host-profile VC 签发在创建 anchor 前确认 anchor intent；participant/service 验证消费 CS-2 attested 读取。不保留旧 did-sdk/chain-sdk 兼容层或旧写请求签名。
 > 直接升级：不保留旧 did-sdk/chain-sdk 兼容层；SD 使用 did-sdk SD v2（`sha-256-v2`）。
 >
 > - 契约与实现：[`docs/ChainSdk-Interface-Contract.md`](docs/ChainSdk-Interface-Contract.md)（唯一规范文档）
@@ -74,7 +76,7 @@ chain-sdk（本仓库：did-sdk 服务侧超集；锚定读、锚定写、参与
 |---|---|---|
 | `Mock` | 内存读；无 `KeyVault`；断言签名返回 `SignerUnavailable` | 内存读写；两类密钥 |
 | `Centralized` | HTTP 只读；无 `KeyVault` | HTTP 读写；链账户签名 + did:web 断言签名 |
-| `Chain` | 本预发布未实现；配置字段保留 | 本预发布未实现；配置字段保留 |
+| `Chain` | 本版本未实现；配置字段保留 | 本版本未实现；配置字段保留 |
 
 **越权行为（两后端一致）**：
 
@@ -228,7 +230,7 @@ VC body、SD v2 和 issuer proof 机制由 did-sdk 提供。参与方签名私�
   `tokio-tungstenite(rustls-tls-webpki-roots)`；
 - 禁止 `native-tls` / `openssl` / 未 bundled 的 `-sys` 依赖；
 - `ring` 是 `rustls` 的传递依赖（纯 Rust + 汇编，无系统库），被接受；
-- 本预发布不包含 `subxt`/Chain 后端；`did-sdk` 依赖树中也不出现 `subxt`。
+- 本版本不包含 `subxt`/Chain 后端；`did-sdk` 依赖树中也不出现 `subxt`。
 
 ---
 

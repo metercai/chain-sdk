@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "chain-sdk"
-version = "0.4.0-rc.10"
+version = "0.4.0"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -414,8 +414,8 @@ checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 
 [[package]]
 name = "did-sdk"
-version = "0.5.0-rc.2"
-source = "git+https://github.com/metercai/did-sdk?rev=707dede7b2d982512e41e609a94fd3058e2f9240#707dede7b2d982512e41e609a94fd3058e2f9240"
+version = "0.5.0"
+source = "git+https://github.com/metercai/did-sdk?tag=v0.5.0#6ee84612d869e47dc4c0dad70e1ced055f106f52"
 dependencies = [
  "argon2",
  "async-lock",
