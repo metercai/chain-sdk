@@ -139,9 +139,10 @@ impl CentralizedChainSdk {
         self.anchors.write().await.remove(anchor_id);
     }
 
-    /// 发送签名写请求（调用方必须先完成角色门禁）。
+    /// 发送 v2 签名写请求（调用方必须先完成角色门禁）。
     ///
-    /// 待签名字节 = `op || "\n" || canonical_json(body)`；签名头见附录 C.2。
+    /// 待签名字节绑定 method/path+query/op/timestamp/nonce/canonical body；
+    /// 签名头见附录 C.2。
     async fn signed_post<T: Serialize>(
         &self,
         op: &str,
@@ -158,19 +159,35 @@ impl CentralizedChainSdk {
             .as_ref()
             .ok_or_else(|| ChainSdkError::SignerUnavailable("keys not loaded".into()))?;
 
+        let url = self.url(segments)?;
+        let path_and_query = match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_owned(),
+        };
         let canonical = crate::canonical::canonical_json(body)?;
-        let mut payload = Vec::with_capacity(op.len() + 1 + canonical.len());
-        payload.extend_from_slice(op.as_bytes());
-        payload.push(b'\n');
-        payload.extend_from_slice(&canonical);
+        let timestamp = crate::request_auth::current_request_timestamp();
+        let nonce = crate::request_auth::generate_request_nonce()?;
+        let payload = crate::request_auth::request_signing_input(
+            "POST",
+            &path_and_query,
+            op,
+            timestamp,
+            &nonce,
+            &canonical,
+        );
 
         // S14：经唯一入口签名，强制 chain-account/ namespace。
         let signature =
             crate::keys::sign_extrinsic(vault.as_ref(), &keys.chain_account, &payload).await?;
 
-        let url = self.url(segments)?;
         self.http
             .post(url)
+            .header(
+                crate::request_auth::HEADER_VERSION,
+                crate::request_auth::REQUEST_AUTH_VERSION,
+            )
+            .header(crate::request_auth::HEADER_TIMESTAMP, timestamp.to_string())
+            .header(crate::request_auth::HEADER_NONCE, nonce)
             .header("x-chain-signer", &keys.chain_account.0)
             .header("x-chain-signature", hex::encode(&signature.0))
             .header("x-chain-op", op)

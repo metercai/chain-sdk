@@ -1,7 +1,7 @@
-//! S7：Centralized 写请求签名（`x-chain-signer` / `x-chain-signature` / `x-chain-op`）。
+//! S7：Centralized 写请求签名 v2（method/path/timestamp/nonce/body）。
 //!
 //! 覆盖：
-//! - `op || "\n" || canonical_json(body)` 待签名字节可用 sr25519 公钥验证；
+//! - 待签名字节绑定 method/path+query/op/timestamp/nonce/canonical body；
 //! - 每个写端点 method + path 正确；
 //! - `x-chain-*` 头存在且格式正确；
 //! - Verifier 写操作在发出任何 HTTP 请求之前被拒绝（S9）。
@@ -12,6 +12,7 @@ use chain_sdk::config::{
     ChainSdkConfig, ChainSdkMode, DidConfig, KeyVaultConfig, KeyVaultKeys, ParticipantConfig,
     SdkRole, build_centralized_chain_sdk,
 };
+use chain_sdk::request_auth::request_signing_input;
 use chain_sdk::{AnchorCreateOptions, AnchorType, ChainSdk, ChainSdkError};
 use did_sdk::keyvault_core::{FileKeystore, KeyAlgorithm, KeyNamespace, KeyVault, PublicKey};
 use secrecy::SecretString;
@@ -158,6 +159,30 @@ async fn create_anchor_signs_canonical_request() {
     assert_eq!(
         request
             .headers
+            .get("x-chain-version")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "2"
+    );
+    let timestamp: u64 = request
+        .headers
+        .get("x-chain-timestamp")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let nonce = request
+        .headers
+        .get("x-chain-nonce")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(nonce.len(), 32);
+    assert_eq!(
+        request
+            .headers
             .get("x-chain-signer")
             .unwrap()
             .to_str()
@@ -185,14 +210,21 @@ async fn create_anchor_signs_canonical_request() {
         canonical.as_bytes()
     );
 
-    let payload = format!("create_anchor\n{canonical}");
+    let payload = request_signing_input(
+        "POST",
+        request.url.path(),
+        "create_anchor",
+        timestamp,
+        nonce,
+        canonical.as_bytes(),
+    );
     assert!(
         did_sdk::keyvault_core::crypto::sr25519::verify(
             &fixture.chain_public,
-            payload.as_bytes(),
+            &payload,
             &signature
         ),
-        "signature must verify over op || \\n || canonical body"
+        "signature must verify over the v2 request preimage"
     );
 }
 

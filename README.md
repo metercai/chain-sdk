@@ -4,7 +4,7 @@
 **did-sdk 0.5 的服务侧超集**。在 did-sdk 的 DID 方法/VC 钱包/SD/校验之上，增加 `did:web`、
 参与方/发行方签名、服务侧 VC 签发编排、锚定读写、链上 DID 解析、断言签名与事件订阅。
 
-> **当前状态：chain-sdk `0.4.0-rc.4`（R1 pre-release；did-sdk `0.5.0-rc.2`，commit `707dede` 基础 SDK + 共享 anchor 验证层）；无最终 tag。**
+> **当前状态：chain-sdk `0.4.0-rc.5`（R1 pre-release；did-sdk `0.5.0-rc.2`，commit `707dede` 基础 SDK + 共享 anchor 验证层 + 写请求签名 v2）；无最终 tag。**
 > Mock 和 Centralized 是已实现后端；Substrate `Chain` 后端不在本预发布中（保留配置字段）。
 > 直接升级：不保留旧 did-sdk/chain-sdk 兼容层；SD 使用 did-sdk SD v2（`sha-256-v2`）。
 >
@@ -307,7 +307,7 @@ SD v2 哈希公式、字段/类型边界与 `_sd_alg = "sha-256-v2"` 由 did-sdk
 - 私钥永不导出：`KeyVault` 只提供 `sign` / `public_key`；
 - 两层 namespace 校验：`chain-sdk::keys` 前缀校验 + `keyvault-core` 内部校验；
 - 配置与日志不包含密码、私钥、密文；`SecretString` 使用 redacted `Debug`；
-- 写请求体签名覆盖 `op + canonical JSON`，通过 `x-chain-*` 头传递；canonical 实现已公开
+- 写请求体签名 v2 覆盖 `method + path/query + op + timestamp + nonce + canonical JSON`，通过 `x-chain-*` 头传递；canonical 实现已公开
   (`chain_sdk::canonical_json`)，服务端可逐字节复现；
 - `UserRejected` 从 `KeyVaultError::UserRejected` 1:1 透传，不做字符串比较；
 - 服务 VC 签发在写 anchor 前确认 anchor intent/payload hash；handler 拒绝、缺失或超时

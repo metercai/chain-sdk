@@ -42,6 +42,7 @@ pub mod error;
 pub mod events;
 pub mod keys;
 pub mod mock;
+pub mod request_auth;
 mod request_policy;
 pub mod sd;
 pub mod service_identity;
