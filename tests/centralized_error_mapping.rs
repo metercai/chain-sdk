@@ -135,14 +135,14 @@ async fn internal_error_maps_to_chain_unavailable() {
 async fn unauthorized_code_maps_to_unauthorized() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/participants/4/domains"))
+        .and(path("/participants/4/controller-did"))
         .respond_with(ResponseTemplate::new(403).set_body_json(error_body("INVALID_SIGNATURE")))
         .mount(&server)
         .await;
 
     let error = sdk(&server)
         .await
-        .update_authorized_domains(4, vec!["example.com".into()])
+        .update_controller_did(4, "did:web:new.example.com", b"proof")
         .await
         .unwrap_err();
     assert!(matches!(error, ChainSdkError::Unauthorized(_)));
@@ -152,14 +152,14 @@ async fn unauthorized_code_maps_to_unauthorized() {
 async fn inactive_participant_keeps_participant_id() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/participants/4/domains"))
+        .and(path("/participants/4/controller-did"))
         .respond_with(ResponseTemplate::new(409).set_body_json(error_body("PARTICIPANT_INACTIVE")))
         .mount(&server)
         .await;
 
     let error = sdk(&server)
         .await
-        .update_authorized_domains(4, vec!["example.com".into()])
+        .update_controller_did(4, "did:web:new.example.com", b"proof")
         .await
         .unwrap_err();
     assert!(matches!(error, ChainSdkError::ParticipantInactive(4)));

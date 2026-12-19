@@ -3,7 +3,7 @@
 //! **所有写方法与断言签名必须在校验后端逻辑之前调用本模块**：
 //!
 //! - `create_anchor` / `revoke_anchor` / `renew_anchor` → [`RoleGate::ensure_issuer`]
-//! - `update_authorized_domains` / `update_controller_did` → [`RoleGate::ensure_self`]
+//! - `update_controller_did` → [`RoleGate::ensure_self`]
 //! - `sign_participant_assertion` → [`RoleGate::ensure_signer`]
 //!
 //! 本模块**不读取** `business_types`（S20）：权限只取决于 [`SdkRole`] 与

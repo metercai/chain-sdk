@@ -86,10 +86,6 @@ async fn verifier_cannot_write_any_backend() {
         Err(ChainSdkError::Unauthorized(_))
     ));
     assert!(matches!(
-        sdk.update_authorized_domains(4, vec!["a.com".into()]).await,
-        Err(ChainSdkError::Unauthorized(_))
-    ));
-    assert!(matches!(
         sdk.update_controller_did(4, "did:web:evil.example.com", b"proof")
             .await,
         Err(ChainSdkError::Unauthorized(_))
@@ -116,10 +112,6 @@ async fn verifier_write_does_not_mutate_state() {
 async fn issuer_cannot_manage_other_participants() {
     let sdk = issuer_with_fixture();
     assert!(matches!(
-        sdk.update_authorized_domains(999, vec![]).await,
-        Err(ChainSdkError::Unauthorized(_))
-    ));
-    assert!(matches!(
         sdk.update_controller_did(999, "did:web:evil.example.com", b"proof")
             .await,
         Err(ChainSdkError::Unauthorized(_))
@@ -137,20 +129,6 @@ async fn issuer_cannot_revoke_or_renew_another_submitters_anchor() {
         sdk.renew_anchor("anchor:delegated-1", 100).await,
         Err(ChainSdkError::Unauthorized(_))
     ));
-}
-
-#[tokio::test]
-async fn issuer_updates_own_domains() {
-    let sdk = issuer_with_fixture();
-    sdk.update_authorized_domains(4, vec!["mail.example.com".into(), "example.com".into()])
-        .await
-        .unwrap();
-
-    let participant = sdk.get_participant(4).await.unwrap();
-    assert_eq!(
-        participant.authorized_domains,
-        vec!["mail.example.com", "example.com"]
-    );
 }
 
 #[tokio::test]
@@ -261,7 +239,8 @@ async fn inactive_participant_cannot_self_manage() {
     let sdk = build_mock_chain_sdk_with_state(&issuer_config(4, None), state).unwrap();
 
     assert!(matches!(
-        sdk.update_authorized_domains(4, vec![]).await,
+        sdk.update_controller_did(4, "did:web:inactive.example.com", b"proof")
+            .await,
         Err(ChainSdkError::ParticipantInactive(4))
     ));
 }

@@ -68,10 +68,6 @@ async fn verifier_is_read_only_in_all_backends() {
             "{mode:?}: verifier create_anchor must be Unauthorized"
         );
         assert!(matches!(
-            sdk.update_authorized_domains(4, vec![]).await,
-            Err(ChainSdkError::Unauthorized(_))
-        ));
-        assert!(matches!(
             sdk.sign_participant_assertion(b"payload", AssertionPurpose::VcIssuance)
                 .await,
             Err(ChainSdkError::SignerUnavailable(_))

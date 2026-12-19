@@ -316,12 +316,6 @@ async fn revoke_and_renew_hit_expected_paths_and_invalidate_cache() {
 async fn participant_update_paths() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/participants/4/domains"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
         .and(path("/participants/4/controller-did"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
         .expect(1)
@@ -330,9 +324,6 @@ async fn participant_update_paths() {
 
     let fixture = issuer_fixture(&server, 60).await;
     let sdk = build_centralized_chain_sdk(&fixture.config).unwrap();
-    sdk.update_authorized_domains(4, vec!["example.com".into()])
-        .await
-        .unwrap();
     sdk.update_controller_did(4, "did:web:new.example.com", b"proof")
         .await
         .unwrap();
@@ -357,10 +348,6 @@ async fn issuer_cannot_update_others() {
     let fixture = issuer_fixture(&server, 60).await;
     let sdk = build_centralized_chain_sdk(&fixture.config).unwrap();
 
-    assert!(matches!(
-        sdk.update_authorized_domains(999, vec![]).await,
-        Err(ChainSdkError::Unauthorized(_))
-    ));
     assert!(matches!(
         sdk.update_controller_did(999, "did:web:evil.example.com", b"proof")
             .await,

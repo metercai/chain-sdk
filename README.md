@@ -4,7 +4,7 @@
 **did-sdk 0.5 的服务侧超集**。在 did-sdk 的 DID 方法/VC 钱包/SD/校验之上，增加 `did:web`、
 参与方/发行方签名、服务侧 VC 签发编排、锚定读写、链上 DID 解析、断言签名与事件订阅。
 
-> **当前状态：chain-sdk `0.4.0-rc.7`（R1 pre-release；did-sdk `0.5.0-rc.2`，commit `707dede` 基础 SDK + 共享 anchor 验证层 + 写请求签名 v2 + did:web resolver 公共入口 + 强制 new-controller proof）；无最终 tag。**
+> **当前状态：chain-sdk `0.4.0-rc.8`（R1 pre-release；did-sdk `0.5.0-rc.2`，commit `707dede` 基础 SDK + 共享 anchor 验证层 + 写请求签名 v2 + did:web resolver 公共入口 + 强制 new-controller proof + root-only domain 治理边界）；无最终 tag。**
 > Mock 和 Centralized 是已实现后端；Substrate `Chain` 后端不在本预发布中（保留配置字段）。
 > 直接升级：不保留旧 did-sdk/chain-sdk 兼容层；SD 使用 did-sdk SD v2（`sha-256-v2`）。
 >

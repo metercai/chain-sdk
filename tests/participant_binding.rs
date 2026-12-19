@@ -135,9 +135,6 @@ async fn business_types_do_not_affect_authorization() {
         .clear();
     let sdk = build_mock_chain_sdk_with_state(&issuer_config(), state).unwrap();
 
-    sdk.update_authorized_domains(4, vec!["example.com".into()])
-        .await
-        .unwrap();
     sdk.update_controller_did(4, "did:web:renamed.example.com", b"proof")
         .await
         .unwrap();
@@ -148,7 +145,8 @@ async fn business_types_do_not_affect_authorization() {
         vec![chain_sdk::BusinessType::ChainOwner];
     let sdk = build_mock_chain_sdk_with_state(&issuer_config(), state).unwrap();
     assert!(matches!(
-        sdk.update_authorized_domains(7, vec![]).await,
+        sdk.update_controller_did(7, "did:web:evil.example.com", b"proof")
+            .await,
         Err(chain_sdk::ChainSdkError::Unauthorized(_))
     ));
 }

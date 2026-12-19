@@ -694,37 +694,6 @@ impl ChainSdk for MockChainSdk {
         Ok(())
     }
 
-    async fn update_authorized_domains(
-        &self,
-        participant_id: u32,
-        domains: Vec<String>,
-    ) -> Result<(), ChainSdkError> {
-        self.ensure_self(participant_id)?;
-        self.check_failure("update_authorized_domains").await?;
-
-        {
-            let mut state = self.state.write().await;
-            let participant = state
-                .participants
-                .get_mut(&participant_id)
-                .ok_or(ChainSdkError::ParticipantNotFound(participant_id))?;
-            if !participant.active {
-                return Err(ChainSdkError::ParticipantInactive(participant_id));
-            }
-            participant.authorized_domains = domains.clone();
-        }
-
-        self.persist().await?;
-        self.emit_event(
-            "ParticipantUpdated",
-            None,
-            Some(participant_id),
-            serde_json::json!({ "field": "authorized_domains", "domains": domains }),
-        )
-        .await;
-        Ok(())
-    }
-
     async fn update_controller_did(
         &self,
         participant_id: u32,

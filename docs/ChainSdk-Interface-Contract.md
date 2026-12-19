@@ -2,7 +2,7 @@
 
 | Item | Value |
 |---|---|
-| Package | `chain-sdk` `0.4.0-rc.7` |
+| Package | `chain-sdk` `0.4.0-rc.8` |
 | Base | single `did-sdk` `0.5.0-rc.2` |
 | Nature | server-side Rust library (`ChainSdk` contract over Mock/Centralized backends) |
 | Backends | `Mock`, `Centralized`; the `Chain` backend is not implemented |
@@ -152,11 +152,6 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
     async fn revoke_anchor(&self, anchor_id: &str) -> Result<(), ChainSdkError>;
     async fn renew_anchor(&self, anchor_id: &str, new_valid_until: u64) -> Result<(), ChainSdkError>;
 
-    async fn update_authorized_domains(
-        &self,
-        participant_id: u32,
-        domains: Vec<String>,
-    ) -> Result<(), ChainSdkError>;
     async fn update_controller_did(
         &self,
         participant_id: u32,
@@ -184,7 +179,7 @@ Semantics:
 
 - `participant_did()` returns the local controller DID and is the issuer DID for issued VCs. A successful local `update_controller_did` updates it for later operations; a change made outside the instance requires a rebuild/restart.
 - `valid_until == 0` means permanent. Replacing a permanent anchor returns `AnchorPermanent`; revoking an already revoked anchor returns `AnchorRevoked`. `create_anchor` is `create_anchor_with_options(..., AnchorCreateOptions::default())`.
-- `update_authorized_domains` and `update_controller_did` may address only the instance's own `participant_id`; otherwise `Unauthorized`. Other participant-record administration is outside this API. `update_controller_did` requires the new-controller governance proof envelope in `new_did_signature`; it is sent as lowercase hex alongside `controller_did`. The Centralized service verifies the proof and its did:key/did:web controller binding. The Mock backend requires a non-empty value but does not implement chain-owner governance proof verification.
+- `update_controller_did` may address only the instance's own `participant_id`; otherwise `Unauthorized`. Other participant-record administration, including root-managed `authorized_domains` updates, is outside this API. `update_controller_did` requires the new-controller governance proof envelope in `new_did_signature`; it is sent as lowercase hex alongside `controller_did`. The Centralized service verifies the proof and its did:key/did:web controller binding. The Mock backend requires a non-empty value but does not implement chain-owner governance proof verification.
 - `subscribe_event` is synchronous and `Unsubscribe` is `FnOnce`. The `"*"` event name subscribes to all events. Implementations never hold the callback table lock across an `await`. A panicking subscriber is caught and does not block other subscribers.
 - `set_request_handler` installs the host policy that did-sdk calls for confirmation. chain-sdk wraps that handler so every callback is bounded by a 30-second timeout. There is no default handler; a confirmation-required operation without one fails closed with `ConfirmationUnavailable`.
 - `preflight` fails with `ConfigError` when `mode = centralized`, `vc_wallet` is enabled, and `attestation_trust_root` is absent. For an `Issuer` it then loads both configured keys; for a `Verifier` it loads no keys and otherwise returns `Ok`.
@@ -322,10 +317,10 @@ Every write and assertion-signing path checks the gate before backend logic or a
 | Method | Gate |
 |---|---|
 | `create_anchor`, `create_anchor_with_options`, `revoke_anchor`, `renew_anchor` | `ensure_issuer()` |
-| `update_authorized_domains`, `update_controller_did` | `ensure_self(participant_id)` (Issuer, then own participant id) |
+| `update_controller_did` | `ensure_self(participant_id)` (Issuer, then own participant id) |
 | `sign_participant_assertion` | `ensure_signer()` (Issuer, and `issuer_signing` enabled) |
 
-`business_types` is never consulted for authorization; `authorized_domains` is maintained by self-management but chain-sdk does not use it to authorize operations. `ChainRole` is used only by the checks described in §2.2 and §7.3.
+`business_types` is never consulted for authorization; `authorized_domains` are root-managed by chain-owner governance and chain-sdk does not use them to authorize operations. `ChainRole` is used only by the checks described in §2.2 and §7.3.
 
 ### 4.4 Vault injection and host integration
 

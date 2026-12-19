@@ -92,7 +92,7 @@ async fn mock_wildcard_receives_participant_updates() {
         )
         .unwrap();
 
-    sdk.update_authorized_domains(4, vec!["example.com".into()])
+    sdk.update_controller_did(4, "did:web:event.example.com", b"proof")
         .await
         .unwrap();
 

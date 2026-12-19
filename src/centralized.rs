@@ -798,30 +798,6 @@ impl ChainSdk for CentralizedChainSdk {
         Ok(())
     }
 
-    async fn update_authorized_domains(
-        &self,
-        participant_id: u32,
-        domains: Vec<String>,
-    ) -> Result<(), ChainSdkError> {
-        self.ensure_self(participant_id)?;
-        let response = self
-            .signed_post(
-                "update_authorized_domains",
-                &["participants", &participant_id.to_string(), "domains"],
-                &serde_json::json!({ "domains": domains }),
-            )
-            .await?;
-        ensure_success(
-            response,
-            "update_authorized_domains",
-            ErrorContext {
-                participant_id: Some(participant_id),
-                ..Default::default()
-            },
-        )
-        .await
-    }
-
     async fn update_controller_did(
         &self,
         participant_id: u32,

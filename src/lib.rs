@@ -371,13 +371,6 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
 
     // ===== 参与方自身管理写（仅 Issuer，且仅自身，S19） =====
 
-    /// 更新自身参与方的授权域名列表；修改他人返回 `Unauthorized`。
-    async fn update_authorized_domains(
-        &self,
-        participant_id: u32,
-        domains: Vec<String>,
-    ) -> Result<(), ChainSdkError>;
-
     /// 更新自身参与方的 `controller_did`；修改他人返回 `Unauthorized`。
     ///
     /// `new_did_signature` is the chain-owner governance proof envelope from the

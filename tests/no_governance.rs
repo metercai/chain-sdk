@@ -21,7 +21,6 @@ const EXPECTED_METHODS: &[&str] = &[
     "create_anchor",
     "revoke_anchor",
     "renew_anchor",
-    "update_authorized_domains",
     "update_controller_did",
     "sign_participant_assertion",
     "subscribe_event",
