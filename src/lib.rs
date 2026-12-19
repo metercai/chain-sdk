@@ -28,7 +28,7 @@
 //!
 //! # 实现状态
 //!
-//! R1 pre-release：Mock/Centralized 后端与 did-sdk 0.5 服务签发/验证集成已实现；
+//! R1 pre-release：Mock/Centralized 后端与 did-sdk 0.5.0-rc.1 服务签发/验证集成已实现；
 //! Substrate Chain 后端不在本预发布中。规范见 `docs/ChainSdk-Interface-Contract.md`。
 
 pub mod attestation;
@@ -68,7 +68,7 @@ pub use did_adapter::ChainDidWebResolver;
 pub use did_sdk;
 pub use did_sdk::keyvault_core;
 pub use did_sdk::{
-    CredentialStatus, RequestHandler, VerifiableCredential, VerifiablePresentation,
+    AnchorIntent, CredentialStatus, RequestHandler, VerifiableCredential, VerifiablePresentation,
     VerificationReason,
 };
 pub use error::ChainSdkError;

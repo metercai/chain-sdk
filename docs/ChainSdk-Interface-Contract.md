@@ -3,8 +3,8 @@
 | Item | Value |
 |---|---|
 | Document | ChainSdk interface contract and implementation specification |
-| Package | `chain-sdk` `0.4.0-rc.2` R1 pre-release (did-sdk 0.5 pre-release base) |
-| Status | R1 audit build; did-sdk pin `d75c5fe` (pre-release), SD v2, service-issued VC via did-sdk, no final release tag. Mock/Centralized are the implemented backends; the Substrate Chain backend remains future work. |
+| Package | `chain-sdk` `0.4.0-rc.3` R1 pre-release (did-sdk `0.5.0-rc.1` commit `09bcb8f`) |
+| Status | R1 audit build; did-sdk pre-anchor confirmation/AnchorIntent integrated, SD v2, service-issued VC via did-sdk, no final release tag. Mock/Centralized are the implemented backends; the Substrate Chain backend remains future work. |
 | Audience | Service-side Rust applications (gateways, issuers, verifiers), `chain-owner-sdk`, `did-sdk` maintainers |
 | Normative | This document is the single source of truth for the contract. Any change follows §13. |
 
@@ -277,13 +277,12 @@ pub type Unsubscribe = Box<dyn FnOnce() + Send + Sync>;
   `attestation_trust_root`; hosts should call it at
   startup because the synchronous constructors cannot await the KeyVault.
 - `set_request_handler` installs the host service-issuance policy. chain-sdk wraps the handler
-  with a 30 second timeout; no handler means `ConfirmationUnavailable`, and a denial/timeout is
-  compensated by revoking an already-created anchor.
-- **Known did-sdk ordering limitation (R1 waiver):** did-sdk creates the anchor before invoking
-  the host handler, so confirmation is not a pre-write gate. A denied/timeout issuance leaves a
-  revoked anchor and its metadata; ambiguous create responses without an id cannot be
-  compensated. The handler also does not receive anchor type/validity/subject/public_payload.
-  Fixing this requires a did-sdk ordering/metadata change; tracked for R2/R3.
+  with a 30 second timeout. did-sdk confirms before creating the anchor: no handler, denial or
+  timeout leaves no anchor. A later signer failure after anchor creation is compensated by
+  revoking the anchor.
+- The service-issuance handler receives did-sdk `VcIssueRequest` with `anchor_intent`
+  (`anchor_type`, `valid_until`, `subject`, `public_payload`, `service_id`, `idempotency_key`)
+  and `anchor_payload_hash`; `anchor_id` is absent. The anchor is created only after approval.
 - `capabilities` returns the effective flags after role convergence. DID resolution,
   service VC/SD paths and assertion signing enforce `did_resolution`, `vc_wallet` and
   `issuer_signing` respectively.
@@ -325,8 +324,8 @@ See §7.
 | `ParticipantRecord` | `participant_id: u32`, `controller_did: String`, `operator: String` (SS58), `chain_role: ChainRole`, `business_types: Vec<BusinessType>`, `authorized_domains: Vec<String>`, `active: bool` |
 | `AnchorRecord` | `anchor_id`, `anchor_type: AnchorType`, `submitter_id: u32`, `issuer_did: String`, `delegated_by_did: Option<String>`, `payload_hash: String`, `revoked: bool`, `created_at: u64`, `valid_until: u64`, `subject: Option<AnchorSubject>`, `public_payload: Option<serde_json::Value>`, `service_id: Option<String>` |
 | `AnchorSummary` | public subject-scoped projection: `anchor_id`, `anchor_type`, `issuer_did`, `payload_hash`, `revoked`, `created_at`, `valid_until`, `subject`, `public_payload` |
-| `AnchorCreateOptions` | `subject: Option<AnchorSubject>`, `public_payload: Option<serde_json::Value>`, `service_id: Option<String>` |
-| `SdIssueRequest` | `credential_type`, `subject_did`, `mandatory_claims`, `disclosable_claims`, `anchor_type` (must be `IssuedVc`), `valid_until`, `anchor_options`, `expiration_date`, `credential_status` |
+| `AnchorCreateOptions` | `subject: Option<AnchorSubject>`, `public_payload: Option<serde_json::Value>`, `service_id: Option<String>`, `idempotency_key: Option<String>` |
+| `SdIssueRequest` | `credential_type`, `subject_did`, `mandatory_claims`, `disclosable_claims`, `anchor_type` (must be `IssuedVc`), `valid_until`, `anchor_options`, `idempotency_key: Option<String>`, `expiration_date`, `credential_status` |
 | `SdIssuedCredential` | `credential`, `disclosures`, `anchor_id`, `payload_hash` |
 | `SdVerificationReport` | `verified`, `anchor_id` (first credential), `disclosed` (aggregate), `undisclosed_count`, per-credential `credential_anchor_ids` and `credential_disclosures` |
 | `DidRecord` | `did: String`, `doc_hash: Option<String>`, `owner: Option<String>`, `block_number: Option<u64>` |
@@ -498,7 +497,7 @@ and `/` are safe.
 
 | Operation | Request |
 |---|---|
-| create anchor | `POST /anchors` ← `{anchor_type, payload_hash, valid_until}` or the scoped create shape with `subject/public_payload/service_id` → `{anchor_id}` |
+| create anchor | `POST /anchors` ← `{anchor_type, payload_hash, valid_until}` or the scoped create shape with `subject/public_payload/service_id/idempotency_key` → `{anchor_id}` |
 | revoke | `POST /anchors/{id}/revoke` ← `{}` |
 | renew | `POST /anchors/{id}/renew` ← `{valid_until}` |
 | domains | `POST /participants/{id}/domains` ← `{domains}` |
@@ -515,6 +514,17 @@ headers = x-chain-signer: <KeyId>
 
 `canonical_json`: recursive ascending object keys, compact separators, UTF-8; **floating point
 numbers are rejected**. `op` values are the method names above.
+
+**Create-anchor idempotency/retry.** `AnchorCreateOptions.idempotency_key` and
+`SdIssueRequest.idempotency_key` are optional 1..=128 visible-ASCII keys; when `SdIssueRequest`
+has none, chain-sdk generates a 32-byte lowercase-hex key for that issuance attempt and reuses it
+for every provider/anchor retry. Callers that need survival across caller-level retries/restarts
+must supply a stable key (decision 8). The key is sent as a signed field in the create-anchor
+body. Centralized performs up to **3 attempts total** on `NetworkError`/`ChainUnavailable`, but
+only when an idempotency key is present; 4xx/invalid/unauthorized/conflict errors are never
+retried. Mock ignores idempotency. Retrying is safe only after chain-owner CO-B idempotency is
+deployed; against an older chain-owner the key is ignored and a 5xx/timeout retry could create a
+duplicate.
 
 **Cache.** `get_anchor` is cached (TTL = `cache_ttl_secs`; `0` disables). `revoke_anchor` and
 `renew_anchor` invalidate the cached entry. Verification/status paths use
@@ -553,7 +563,7 @@ before (`get_anchor` → `AnchorNotFound`, `get_participant` → `ParticipantNot
 | `PARTICIPANT_NOT_FOUND` | `ParticipantNotFound(participant_id)` |
 | `PARTICIPANT_INACTIVE` | `ParticipantInactive(participant_id)` |
 | `UNAUTHORIZED`, `NOT_CHAIN_OWNER`, `INVALID_SIGNATURE`, `INVALID_DID_SIGNATURE`, `INVALID_OPERATOR_SIGNATURE`, `INVALID_DELEGATION_SIGNATURE`, `ISSUER_NOT_AUTHORIZED` | `Unauthorized(message)` |
-| `PARTICIPANT_ALREADY_EXISTS`, `DID_ALREADY_BOUND`, `OPERATOR_ALREADY_BOUND`, `CONFLICT`, `INVALID_ARGUMENT` | `InvalidArgument(message)` |
+| `PARTICIPANT_ALREADY_EXISTS`, `DID_ALREADY_BOUND`, `OPERATOR_ALREADY_BOUND`, `CONFLICT`, `INVALID_ARGUMENT`, `IDEMPOTENCY_KEY_CONFLICT`, `INVALID_IDEMPOTENCY_KEY` | `InvalidArgument(message)` |
 | `INTERNAL`, `UNAVAILABLE` | `ChainUnavailable(message)` |
 | unknown / non-JSON | status-code fallback: 401/403 → `Unauthorized`; 409 → `InvalidArgument`; 5xx → `ChainUnavailable`; other → `NetworkError` |
 
@@ -658,14 +668,17 @@ A fresh salt is generated for each claim of each VC; the old `sd-v1` golden vect
    participant-key `CredentialIssuer` signer, `CredentialAnchorProvider` and host
    `RequestHandler` policy.
 2. did-sdk builds the VC body, SD v2 `_sd`/disclosures, optional `credentialStatus`, anchor
-   payload hash (`anchor_id`-less, proof-less), calls the anchor provider, confirms
-   `VcIssueRequest`, and signs `IssuedVc-v1`.
-3. chain-sdk calls `create_anchor_with_options` (subject/public_payload/service_id),
-   returns `SdIssuedCredential`, and revokes the anchor on a returned error. On rejected
-   approval, handler timeout, cancellation or signer failure it compensates by revoking the
-   created anchor; ambiguous anchor creation (no returned id) remains a host/chain-owner
-   reconciliation case.
-4. Delivery of `{VC, disclosures}` is an application concern; did-sdk 0.5 stores credentials
+   payload hash (`anchor_id`-less, proof-less), obtains the provider's side-effect-free
+   `AnchorIntent`, and confirms `VcIssueRequest` with `anchor_intent`/`anchor_payload_hash`.
+3. Only after approval does did-sdk call `create_anchor(intent, payload_hash)`; chain-sdk maps
+   the approved intent into `create_anchor_with_options` (subject/public_payload/service_id/
+   idempotency_key), writes `anchor_id`, and did-sdk signs `IssuedVc-v1`.
+4. chain-sdk returns `SdIssuedCredential` only after success and compensates a later signer
+   failure by revoking the known anchor. A rejected/missing handler creates no anchor.
+   Ambiguous anchor creation is retried when an idempotency key is present (CO-B chain-owner
+   idempotency is required); an exhausted ambiguity remains a host/chain-owner reconciliation
+   case.
+5. Delivery of `{VC, disclosures}` is an application concern; did-sdk 0.5 stores credentials
    by content hash through its credential store.
 
 ### 7.4 Presentation (`VP-SD-v1`)

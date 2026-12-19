@@ -59,6 +59,7 @@ fn scoped_create_options_are_api_compilable() {
         subject: Some(AnchorSubject::Email("alice@example.com".into())),
         public_payload: Some(json!({"enc_pub_b64":"AAAA"})),
         service_id: Some("service:base".into()),
+        idempotency_key: None,
     };
     assert!(options.subject.is_some());
     assert!(options.public_payload.is_some());

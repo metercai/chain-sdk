@@ -22,14 +22,16 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use did_sdk::keyvault_core::signing_input::{issued_vc_v1, vp_sd_v1};
 use did_sdk::{
-    CredentialAnchorProvider, CredentialIssuer, CredentialStatus, ServiceCredentialRequest,
-    ServiceIssuedCredential,
+    AnchorIntent, CredentialAnchorProvider, CredentialIssuer, CredentialStatus,
+    ServiceCredentialRequest, ServiceIssuedCredential,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::did_adapter::DidPort;
-use crate::types::{AnchorCreateOptions, AnchorRecord, AnchorType, ParticipantRecord};
+use crate::types::{
+    AnchorCreateOptions, AnchorRecord, AnchorSubject, AnchorType, ParticipantRecord,
+};
 use crate::{ChainSdk, ChainSdkError};
 
 /// Re-export of `did_sdk::Disclosure` (`[salt, name, value]`).
@@ -43,6 +45,7 @@ pub const SD_ALG: &str = did_sdk::sd::SD_ALG;
 const MAX_SD_CREDENTIALS: usize = 8;
 const MAX_STATUS_ENTRIES: usize = 8;
 const MAX_TOTAL_STATUS_ANCHORS: usize = 32;
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 
 /// Issuance request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +65,11 @@ pub struct SdIssueRequest {
     /// Optional M3 scoped-anchor inputs (subject, public payload, service_id).
     #[serde(default)]
     pub anchor_options: AnchorCreateOptions,
+    /// Optional host-supplied stable idempotency key. If absent, chain-sdk
+    /// generates one for the issuance attempt; supply this for recovery across
+    /// caller-level retries/restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
     /// VC expiration (RFC3339; `None` = no expiration).
     pub expiration_date: Option<String>,
     /// Optional standard W3C `credentialStatus` object/array, passed through
@@ -264,6 +272,72 @@ impl IssuanceContext {
     }
 }
 
+fn generate_idempotency_key() -> Result<String, ChainSdkError> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| {
+        ChainSdkError::ChainUnavailable(format!("idempotency key entropy: {error}"))
+    })?;
+    Ok(hex::encode(bytes))
+}
+
+fn validate_idempotency_key(key: &str) -> Result<(), ChainSdkError> {
+    if key.is_empty()
+        || key.len() > MAX_IDEMPOTENCY_KEY_LEN
+        || !key.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(ChainSdkError::InvalidArgument(format!(
+            "idempotency_key must be 1..={MAX_IDEMPOTENCY_KEY_LEN} visible ASCII characters"
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_idempotency_key(request: &SdIssueRequest) -> Result<String, ChainSdkError> {
+    let top_level = request.idempotency_key.as_deref();
+    let nested = request.anchor_options.idempotency_key.as_deref();
+    if let (Some(top_level), Some(nested)) = (top_level, nested) {
+        if top_level != nested {
+            return Err(ChainSdkError::InvalidArgument(
+                "SdIssueRequest.idempotency_key and anchor_options.idempotency_key differ".into(),
+            ));
+        }
+    }
+    match top_level.or(nested) {
+        Some(key) => {
+            validate_idempotency_key(key)?;
+            Ok(key.to_string())
+        }
+        None => generate_idempotency_key(),
+    }
+}
+
+fn parse_anchor_intent(
+    intent: &AnchorIntent,
+) -> Result<(AnchorType, u64, AnchorCreateOptions), ChainSdkError> {
+    let anchor_type =
+        serde_json::from_value::<AnchorType>(intent.anchor_type.clone()).map_err(|error| {
+            ChainSdkError::InvalidArgument(format!("invalid anchor intent type: {error}"))
+        })?;
+    let subject = intent
+        .subject
+        .clone()
+        .map(serde_json::from_value::<AnchorSubject>)
+        .transpose()
+        .map_err(|error| {
+            ChainSdkError::InvalidArgument(format!("invalid anchor subject: {error}"))
+        })?;
+    Ok((
+        anchor_type,
+        intent.valid_until,
+        AnchorCreateOptions {
+            subject,
+            public_payload: intent.public_payload.clone(),
+            service_id: intent.service_id.clone(),
+            idempotency_key: intent.idempotency_key.clone(),
+        },
+    ))
+}
+
 /// chain-sdk issuer signer adapter for did-sdk service issuance.
 struct ChainCredentialIssuer<C: ChainSdk + 'static> {
     sdk: Arc<C>,
@@ -300,9 +374,7 @@ impl<C: ChainSdk + 'static> CredentialIssuer for ChainCredentialIssuer<C> {
 /// chain-sdk anchor creation adapter for did-sdk service issuance.
 struct ChainCredentialAnchorProvider<C: ChainSdk + 'static> {
     sdk: Arc<C>,
-    anchor_type: AnchorType,
-    valid_until: u64,
-    options: AnchorCreateOptions,
+    intent: AnchorIntent,
     context: Arc<IssuanceContext>,
 }
 
@@ -360,15 +432,27 @@ impl<C: ChainSdk + 'static> Drop for AnchorCleanupGuard<C> {
 
 #[async_trait]
 impl<C: ChainSdk + 'static> CredentialAnchorProvider for ChainCredentialAnchorProvider<C> {
-    async fn create_anchor(&self, payload_hash: &str) -> Result<String, did_sdk::DidSdkError> {
+    fn anchor_intent(&self) -> AnchorIntent {
+        self.intent.clone()
+    }
+
+    async fn create_anchor(
+        &self,
+        intent: &AnchorIntent,
+        payload_hash: &str,
+    ) -> Result<String, did_sdk::DidSdkError> {
+        let (anchor_type, valid_until, options) = match parse_anchor_intent(intent) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.context.record_error(error);
+                return Err(did_sdk::DidSdkError::InvalidArgument(
+                    "chain-sdk rejected anchor intent".into(),
+                ));
+            }
+        };
         match self
             .sdk
-            .create_anchor_with_options(
-                self.anchor_type.clone(),
-                payload_hash,
-                self.valid_until,
-                self.options.clone(),
-            )
+            .create_anchor_with_options(anchor_type, payload_hash, valid_until, options)
             .await
         {
             Ok(anchor_id) => {
@@ -417,6 +501,25 @@ pub(crate) async fn issue<C: ChainSdk + 'static>(
             "SD credential issuance requires anchor_type IssuedVc".into(),
         ));
     }
+    let idempotency_key = resolve_idempotency_key(&request)?;
+    let anchor_intent = AnchorIntent {
+        anchor_type: serde_json::to_value(&request.anchor_type).map_err(|error| {
+            ChainSdkError::InvalidArgument(format!("serialize anchor intent type: {error}"))
+        })?,
+        valid_until: request.valid_until,
+        subject: request
+            .anchor_options
+            .subject
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|error| {
+                ChainSdkError::InvalidArgument(format!("serialize anchor subject: {error}"))
+            })?,
+        public_payload: request.anchor_options.public_payload.clone(),
+        service_id: request.anchor_options.service_id.clone(),
+        idempotency_key: Some(idempotency_key),
+    };
 
     let mut subject = Map::new();
     subject.insert("id".into(), Value::String(request.subject_did.clone()));
@@ -470,9 +573,7 @@ pub(crate) async fn issue<C: ChainSdk + 'static>(
     });
     let anchor_provider = Arc::new(ChainCredentialAnchorProvider {
         sdk: Arc::clone(&sdk),
-        anchor_type: request.anchor_type,
-        valid_until: request.valid_until,
-        options: request.anchor_options,
+        intent: anchor_intent,
         context: Arc::clone(&context),
     });
     let mut cleanup = AnchorCleanupGuard::new(Arc::clone(&sdk), Arc::clone(&context));

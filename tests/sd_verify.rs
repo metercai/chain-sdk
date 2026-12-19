@@ -111,6 +111,7 @@ fn request(subject: &str, valid_until: u64) -> SdIssueRequest {
         anchor_type: AnchorType::IssuedVc,
         valid_until,
         anchor_options: Default::default(),
+        idempotency_key: None,
         expiration_date: Some("2036-01-01T00:00:00Z".into()),
         credential_status: None,
     }

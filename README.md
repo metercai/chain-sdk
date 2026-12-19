@@ -4,7 +4,7 @@
 **did-sdk 0.5 的服务侧超集**。在 did-sdk 的 DID 方法/VC 钱包/SD/校验之上，增加 `did:web`、
 参与方/发行方签名、服务侧 VC 签发编排、锚定读写、链上 DID 解析、断言签名与事件订阅。
 
-> **当前状态：chain-sdk `0.4.0-rc.2`（R1 pre-release；did-sdk 0.5 pre-release `d75c5fe` 基础 SDK + 服务侧超集）；无最终 tag。**
+> **当前状态：chain-sdk `0.4.0-rc.3`（R1 pre-release；did-sdk `0.5.0-rc.1`，commit `09bcb8f` 基础 SDK + 服务侧超集）；无最终 tag。**
 > Mock 和 Centralized 是已实现后端；Substrate `Chain` 后端不在本预发布中（保留配置字段）。
 > 直接升级：不保留旧 did-sdk/chain-sdk 兼容层；SD 使用 did-sdk SD v2（`sha-256-v2`）。
 >
@@ -308,6 +308,10 @@ SD v2 哈希公式、字段/类型边界与 `_sd_alg = "sha-256-v2"` 由 did-sdk
 - 写请求体签名覆盖 `op + canonical JSON`，通过 `x-chain-*` 头传递；canonical 实现已公开
   (`chain_sdk::canonical_json`)，服务端可逐字节复现；
 - `UserRejected` 从 `KeyVaultError::UserRejected` 1:1 透传，不做字符串比较；
+- 服务 VC 签发在写 anchor 前确认 anchor intent/payload hash；handler 拒绝、缺失或超时
+  不产生 anchor。签发请求未带 idempotency key 时生成 32-byte hex 键；Centralized 对
+  `NetworkError`/`ChainUnavailable` 使用同一键最多重试到 3 次（仅存在 key 时）。
+  重试安全性依赖 chain-owner CO-B 幂等端点，未部署前不得在可能产生重复 anchor 的环境启用重试。
 - Centralized 验证路径使用 G8 attested anchor（fresh random nonce）；未配置
   `attestation_trust_root` 时 fail closed。仍需信任 chain-sdk 到 chain-owner 的
   participant/service-registry 读取通道；非 loopback 的 Centralized 端点必须是 HTTPS。

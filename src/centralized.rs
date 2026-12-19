@@ -26,6 +26,7 @@ use crate::{
 
 const MAX_ANCHOR_CACHE_ENTRIES: usize = 1024;
 const MAX_READ_BODY_BYTES: usize = 16 * 1024 * 1024;
+const CREATE_ANCHOR_MAX_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone)]
 struct CacheEntry {
@@ -191,6 +192,8 @@ struct CreateAnchorBody<'a> {
     public_payload: Option<&'a serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     service_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idempotency_key: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -303,7 +306,9 @@ fn map_server_code(error: &ServerError, context: ErrorContext<'_>) -> Option<Cha
         | "DID_ALREADY_BOUND"
         | "OPERATOR_ALREADY_BOUND"
         | "CONFLICT"
-        | "INVALID_ARGUMENT" => Some(ChainSdkError::InvalidArgument(message)),
+        | "INVALID_ARGUMENT"
+        | "IDEMPOTENCY_KEY_CONFLICT"
+        | "INVALID_IDEMPOTENCY_KEY" => Some(ChainSdkError::InvalidArgument(message)),
         "INTERNAL" | "UNAVAILABLE" => Some(ChainSdkError::ChainUnavailable(message)),
         _ => None,
     }
@@ -373,6 +378,13 @@ async fn read_json_limited<T: DeserializeOwned>(
     }
     serde_json::from_slice(&body)
         .map_err(|error| ChainSdkError::NetworkError(format!("{op}: invalid JSON: {error}")))
+}
+
+fn create_anchor_is_retryable(error: &ChainSdkError) -> bool {
+    matches!(
+        error,
+        ChainSdkError::NetworkError(_) | ChainSdkError::ChainUnavailable(_)
+    )
 }
 
 fn status_error(status: StatusCode, op: &str) -> ChainSdkError {
@@ -685,13 +697,40 @@ impl ChainSdk for CentralizedChainSdk {
             subject: options.subject.as_ref(),
             public_payload: options.public_payload.as_ref(),
             service_id: options.service_id.as_deref(),
+            idempotency_key: options.idempotency_key.as_deref(),
         };
-        let response = self
-            .signed_post("create_anchor", &["anchors"], &body)
-            .await?;
-        let created: CreateAnchorResponse =
-            parse_json(response, "create_anchor", ErrorContext::default()).await?;
-        Ok(created.anchor_id)
+        let idempotent = options.idempotency_key.is_some();
+        let mut attempt = 0usize;
+        loop {
+            attempt += 1;
+            let result = match self.signed_post("create_anchor", &["anchors"], &body).await {
+                Ok(response) => {
+                    parse_json::<CreateAnchorResponse>(
+                        response,
+                        "create_anchor",
+                        ErrorContext::default(),
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(created) => return Ok(created.anchor_id),
+                Err(error)
+                    if idempotent
+                        && attempt < CREATE_ANCHOR_MAX_ATTEMPTS
+                        && create_anchor_is_retryable(&error) =>
+                {
+                    tracing::warn!(
+                        attempt,
+                        %error,
+                        "create_anchor failed ambiguously; retrying with idempotency key"
+                    );
+                    tokio::time::sleep(Duration::from_millis(100 * attempt as u64)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     async fn revoke_anchor(&self, anchor_id: &str) -> Result<(), ChainSdkError> {

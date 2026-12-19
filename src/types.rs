@@ -107,6 +107,10 @@ pub struct AnchorCreateOptions {
     /// Stable ServiceID for this anchor (M3 Self Identity supplement; AIMail M3 anchors require it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_id: Option<String>,
+    /// Optional idempotency key for create-anchor retries. Chain-owner must
+    /// honor it (CO-B); absent keeps the legacy non-idempotent behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// Attested anchor response; `anchor_json` is the exact UTF-8 anchor JSON.

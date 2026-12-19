@@ -12,7 +12,7 @@ use chain_sdk::config::{
     ChainSdkConfig, ChainSdkMode, DidConfig, KeyVaultConfig, KeyVaultKeys, ParticipantConfig,
     SdkRole, build_centralized_chain_sdk,
 };
-use chain_sdk::{AnchorType, ChainSdk, ChainSdkError};
+use chain_sdk::{AnchorCreateOptions, AnchorType, ChainSdk, ChainSdkError};
 use did_sdk::keyvault_core::{FileKeystore, KeyAlgorithm, KeyNamespace, KeyVault, PublicKey};
 use secrecy::SecretString;
 use serde_json::Value;
@@ -194,6 +194,46 @@ async fn create_anchor_signs_canonical_request() {
         ),
         "signature must verify over op || \\n || canonical body"
     );
+}
+
+#[tokio::test]
+async fn create_anchor_retries_ambiguous_failure_with_same_idempotency_key() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/anchors"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/anchors"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(serde_json::json!({ "anchor_id": "anchor:retry" })),
+        )
+        .with_priority(2)
+        .mount(&server)
+        .await;
+
+    let fixture = issuer_fixture(&server, 60).await;
+    let sdk = build_centralized_chain_sdk(&fixture.config).unwrap();
+    let options = AnchorCreateOptions {
+        idempotency_key: Some("idem-retry-1".into()),
+        ..Default::default()
+    };
+    let anchor_id = sdk
+        .create_anchor_with_options(AnchorType::EmailBinding, "blake2b:retry", 100, options)
+        .await
+        .unwrap();
+    assert_eq!(anchor_id, "anchor:retry");
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2, "one ambiguous failure must be retried");
+    for request in requests {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["idempotency_key"], serde_json::json!("idem-retry-1"));
+    }
 }
 
 #[tokio::test]

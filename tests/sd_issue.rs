@@ -18,7 +18,8 @@ use chain_sdk::{
 use did_sdk::keyvault_core::{FileKeystore, KeyAlgorithm, KeyNamespace, KeyVault, PublicKey};
 use did_sdk::server_request::{AuthorizationResponse, SignatureResponse, VpResponse};
 use did_sdk::{
-    AuthorizationRequest, AutoConfirmHandler, SignatureRequest, VcIssueRequest, VpRequest,
+    AnchorIntent, AuthorizationRequest, AutoConfirmHandler, SignatureRequest, VcIssueRequest,
+    VpRequest,
 };
 use secrecy::SecretString;
 
@@ -43,9 +44,16 @@ fn fixture_state_with_issuer(issuer: &str) -> MockState {
     state
 }
 
+#[derive(Clone)]
+struct IssueRecord {
+    credential_status: Option<serde_json::Value>,
+    anchor_intent: Option<AnchorIntent>,
+    anchor_payload_hash: Option<String>,
+}
+
 struct IssueHandler {
     approve: bool,
-    records: Mutex<Vec<(Option<serde_json::Value>, Option<String>)>>,
+    records: Mutex<Vec<IssueRecord>>,
 }
 
 #[async_trait]
@@ -84,10 +92,11 @@ impl RequestHandler for IssueHandler {
         &self,
         request: &VcIssueRequest<'_>,
     ) -> Result<AuthorizationResponse, did_sdk::DidSdkError> {
-        self.records.lock().unwrap().push((
-            request.credential_status.cloned(),
-            request.anchor_id.map(str::to_owned),
-        ));
+        self.records.lock().unwrap().push(IssueRecord {
+            credential_status: request.credential_status.cloned(),
+            anchor_intent: request.anchor_intent.cloned(),
+            anchor_payload_hash: request.anchor_payload_hash.map(str::to_owned),
+        });
         Ok(AuthorizationResponse {
             approved: self.approve,
             reason: None,
@@ -168,6 +177,7 @@ pub(crate) fn id_card_request(subject: &str) -> SdIssueRequest {
         anchor_type: AnchorType::IssuedVc,
         valid_until: 0,
         anchor_options: Default::default(),
+        idempotency_key: None,
         expiration_date: Some("2036-01-01T00:00:00Z".into()),
         credential_status: None,
     }
@@ -281,7 +291,7 @@ fn issued_disclosures_present(disclosures: &[SdDisclosure]) -> bool {
 }
 
 #[tokio::test]
-async fn handler_approval_receives_anchor_and_credential_status() {
+async fn handler_approval_receives_anchor_intent_and_credential_status() {
     let (_dir, sdk) = issuer_sdk().await;
     let handler = Arc::new(IssueHandler {
         approve: true,
@@ -296,6 +306,7 @@ async fn handler_approval_receives_anchor_and_credential_status() {
     let mut request = id_card_request(&holder);
     request.credential_status = Some(status.clone());
     request.anchor_options.service_id = Some("service:base".into());
+    request.idempotency_key = Some("idem-test-1".into());
 
     let issued = sdk.clone().issue_sd_credential(request).await.unwrap();
 
@@ -303,10 +314,18 @@ async fn handler_approval_receives_anchor_and_credential_status() {
     {
         let records = handler.records.lock().unwrap();
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].0, Some(status));
+        assert_eq!(records[0].credential_status, Some(status));
+        let intent = records[0]
+            .anchor_intent
+            .as_ref()
+            .expect("anchor intent in issue event");
+        assert_eq!(intent.anchor_type, serde_json::json!({"kind": "IssuedVc"}));
+        assert_eq!(intent.valid_until, 0);
+        assert_eq!(intent.service_id.as_deref(), Some("service:base"));
+        assert_eq!(intent.idempotency_key.as_deref(), Some("idem-test-1"));
         assert_eq!(
-            records[0].1.as_deref(),
-            issued.credential.anchor_id.as_deref()
+            records[0].anchor_payload_hash.as_deref(),
+            Some(issued.payload_hash.as_str())
         );
     }
     let anchor = sdk.get_anchor(&issued.anchor_id).await.unwrap();
@@ -314,7 +333,7 @@ async fn handler_approval_receives_anchor_and_credential_status() {
 }
 
 #[tokio::test]
-async fn handler_rejection_revokes_the_created_anchor() {
+async fn handler_rejection_does_not_create_an_anchor() {
     let (_dir, sdk) = issuer_sdk().await;
     let handler = Arc::new(IssueHandler {
         approve: false,
@@ -331,23 +350,18 @@ async fn handler_rejection_revokes_the_created_anchor() {
         .unwrap_err();
     assert!(matches!(error, chain_sdk::ChainSdkError::UserRejected));
 
-    let anchor_id = {
+    {
         let records = handler.records.lock().unwrap();
         assert_eq!(records.len(), 1);
-        records[0].1.clone().expect("anchor id in issue event")
-    };
-    let anchor = sdk.get_anchor(&anchor_id).await.unwrap();
-    assert!(anchor.revoked);
+        assert!(records[0].anchor_intent.is_some());
+        assert!(records[0].anchor_payload_hash.is_some());
+    }
     let after = sdk.list_anchors(None, None).await.unwrap().len();
-    assert_eq!(
-        after,
-        before + 1,
-        "rejected issuance must revoke, not delete"
-    );
+    assert_eq!(after, before, "rejected issuance must not create an anchor");
 }
 
 #[tokio::test]
-async fn missing_handler_fails_closed_and_revokes_the_created_anchor() {
+async fn missing_handler_fails_closed_without_creating_an_anchor() {
     let (_dir, sdk) = issuer_sdk_with_handler(false).await;
     let holder = did_sdk::keyvault_core::crypto::encode_did_key(&[5u8; 32]);
     let before = sdk.list_anchors(None, None).await.unwrap();
@@ -362,16 +376,59 @@ async fn missing_handler_fails_closed_and_revokes_the_created_anchor() {
     ));
 
     let after = sdk.list_anchors(None, None).await.unwrap();
-    assert_eq!(after.len(), before.len() + 1);
-    let known: std::collections::HashSet<&str> = before
-        .iter()
-        .map(|anchor| anchor.anchor_id.as_str())
-        .collect();
-    let created = after
-        .iter()
-        .find(|anchor| !known.contains(anchor.anchor_id.as_str()))
-        .expect("created anchor is recorded for compensation");
-    assert!(created.revoked);
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "missing handler must not create an anchor"
+    );
+}
+
+#[tokio::test]
+async fn generated_idempotency_key_is_visible_to_the_handler() {
+    let (_dir, sdk) = issuer_sdk().await;
+    let handler = Arc::new(IssueHandler {
+        approve: true,
+        records: Mutex::new(Vec::new()),
+    });
+    sdk.set_request_handler(handler.clone());
+    let holder = did_sdk::keyvault_core::crypto::encode_did_key(&[8u8; 32]);
+    sdk.clone()
+        .issue_sd_credential(id_card_request(&holder))
+        .await
+        .unwrap();
+
+    let intent = handler.records.lock().unwrap()[0]
+        .anchor_intent
+        .clone()
+        .expect("anchor intent");
+    let key = intent.idempotency_key.expect("generated idempotency key");
+    assert_eq!(key.len(), 64);
+    assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+}
+
+#[tokio::test]
+async fn invalid_or_conflicting_idempotency_key_fails_before_anchor_creation() {
+    let (_dir, sdk) = issuer_sdk().await;
+    let holder = did_sdk::keyvault_core::crypto::encode_did_key(&[4u8; 32]);
+    let before = sdk.list_anchors(None, None).await.unwrap().len();
+
+    let mut request = id_card_request(&holder);
+    request.idempotency_key = Some("bad key with spaces".into());
+    let error = sdk.clone().issue_sd_credential(request).await.unwrap_err();
+    assert!(matches!(
+        error,
+        chain_sdk::ChainSdkError::InvalidArgument(_)
+    ));
+
+    let mut request = id_card_request(&holder);
+    request.idempotency_key = Some("top-level".into());
+    request.anchor_options.idempotency_key = Some("different".into());
+    let error = sdk.clone().issue_sd_credential(request).await.unwrap_err();
+    assert!(matches!(
+        error,
+        chain_sdk::ChainSdkError::InvalidArgument(_)
+    ));
+    assert_eq!(sdk.list_anchors(None, None).await.unwrap().len(), before);
 }
 
 #[tokio::test]

@@ -115,6 +115,7 @@ async fn vc_wallet_capability_gates_service_issuance() {
         anchor_type: AnchorType::IssuedVc,
         valid_until: 0,
         anchor_options: Default::default(),
+        idempotency_key: None,
         expiration_date: None,
         credential_status: None,
     };
@@ -136,6 +137,7 @@ async fn disabled_issuer_signing_fails_before_anchor_side_effects() {
         anchor_type: AnchorType::IssuedVc,
         valid_until: 0,
         anchor_options: Default::default(),
+        idempotency_key: None,
         expiration_date: None,
         credential_status: None,
     };

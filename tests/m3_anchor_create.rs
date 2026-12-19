@@ -56,6 +56,7 @@ async fn scoped_create_persists_subject_and_public_payload() {
                 subject: Some(AnchorSubject::Email("alice@example.com".into())),
                 public_payload: Some(json!({"enc_pub_b64": "AAAA"})),
                 service_id: Some("service:base".into()),
+                idempotency_key: None,
             },
         )
         .await
@@ -95,6 +96,7 @@ async fn subject_listing_is_filtered_to_active_subject_matches() {
                 subject: Some(AnchorSubject::Email("alice@example.com".into())),
                 public_payload: Some(json!({"enc_pub_b64": "AAAA"})),
                 service_id: None,
+                idempotency_key: None,
             },
         )
         .await
