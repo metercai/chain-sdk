@@ -1,5 +1,6 @@
 //! Selective-disclosure issuance (I1–I6): salted hashes, `_sd`, disclosures, unchanged anchor.
 
+#![allow(deprecated)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};

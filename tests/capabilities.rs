@@ -2,6 +2,7 @@
 //!
 //! 行为断言（集成测试）+ 内部装配断言（`src/config.rs` 单元测试）共同覆盖。
 
+#![allow(deprecated)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use chain_sdk::config::{

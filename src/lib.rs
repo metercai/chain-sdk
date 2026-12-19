@@ -278,6 +278,13 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
     ) -> Result<AttestedAnchor, ChainSdkError>;
 
     /// 列出锚定记录，可按锚定类型与提交者过滤。
+    ///
+    /// Deprecated: the chain-owner service exposes only subject-scoped listing
+    /// and rejects this unscoped request. Use
+    /// [`ChainSdk::list_anchors_by_subject`] with chain-owner.
+    #[deprecated(
+        note = "unscoped listing is not exposed by the chain-owner service; use list_anchors_by_subject"
+    )]
     async fn list_anchors(
         &self,
         anchor_type: Option<AnchorType>,

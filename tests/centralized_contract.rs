@@ -3,6 +3,7 @@
 //! 覆盖：health、get_anchor（200/404/500）、list_anchors 过滤、participants
 //! （含 by-did 编码）、resolve_did（200/404）。
 
+#![allow(deprecated)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use chain_sdk::config::{

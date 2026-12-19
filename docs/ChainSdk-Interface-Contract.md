@@ -2,7 +2,7 @@
 
 | Item | Value |
 |---|---|
-| Package | `chain-sdk` `0.4.0-rc.8` |
+| Package | `chain-sdk` `0.4.0-rc.9` |
 | Base | single `did-sdk` `0.5.0-rc.2` |
 | Nature | server-side Rust library (`ChainSdk` contract over Mock/Centralized backends) |
 | Backends | `Mock`, `Centralized`; the `Chain` backend is not implemented |
@@ -185,7 +185,7 @@ Semantics:
 - `preflight` fails with `ConfigError` when `mode = centralized`, `vc_wallet` is enabled, and `attestation_trust_root` is absent. For an `Issuer` it then loads both configured keys; for a `Verifier` it loads no keys and otherwise returns `Ok`.
 - `health_check` reports the active backend mode. Centralized health failures are returned as `HealthStatus { healthy: false, .. }` rather than as an error.
 - `get_anchor` may be backed by a per-anchor cache (Centralized) and is **not** the authenticated read for security decisions. `get_anchor_fresh` bypasses that cache. `get_anchor_for_verification` is the authenticated verification read; see §6.2–§6.3. `get_anchor_attested` returns the anchor together with a nonce-bound attestation; Mock does not support it.
-- `list_anchors_by_subject` requires a non-empty subject and returns the public `AnchorSummary` projection. Both implementations apply a client-side filter for non-revoked, unexpired entries, the requested anchor type, and case-insensitive subject equality. The unscoped `list_anchors` remains available for services that expose it.
+- `list_anchors_by_subject` requires a non-empty subject and returns the public `AnchorSummary` projection. Both implementations apply a client-side filter for non-revoked, unexpired entries, the requested anchor type, and case-insensitive subject equality. The unscoped `list_anchors` method is deprecated: the chain-owner service requires a subject and rejects unscoped listing, so chain-owner callers must use `list_anchors_by_subject`. No unscoped enumeration is added to the service.
 - `get_participant_by_did` returns `Ok(None)` for an unknown DID; `resolve_did` returns the backend's on-chain DID record and is not delegated to did-sdk. `resolve_did_key` is an offline `did:key` decode. `resolve_did_web` is the chain-sdk service extension described in §5.4.
 - `AssertionPurpose` is advisory and is not part of the signed bytes (did-sdk's VC signing input already carries domain separation). Callers must add their own domain separation inside `payload`.
 - The `chain_sdk::config::Capabilities` value is available both from `capabilities()` and from the configuration types in §8.

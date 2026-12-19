@@ -5,6 +5,7 @@
 //! - `mock.state_path` 存在时启动即加载；
 //! - 状态变更（`advance_time`）后原子写 JSON，重建实例后仍在。
 
+#![allow(deprecated)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
