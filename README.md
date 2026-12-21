@@ -4,10 +4,12 @@
 **did-sdk 0.6 的服务侧超集**。在 did-sdk 的 DID 方法/VC 钱包/SD/校验之上，增加 `did:web`、
 参与方/发行方签名、服务侧 VC 签发编排、锚定读写、链上 DID 解析、断言签名与事件订阅。
 
-> **当前状态：chain-sdk `0.5.0`（did-sdk `0.6.0` 稳定 SelfIdentity 基础 SDK + 共享 anchor 验证层 + 写请求签名 v2 + did:web resolver 公共入口 + 强制 new-controller proof + root-only domain 治理边界 + CS-2 attested participant/service 读取）。**
+> **当前状态：chain-sdk `0.5.1`（did-sdk `0.6.0` 稳定 SelfIdentity 基础 SDK + 共享 anchor 验证层 + 写请求签名 v2 + did:web resolver 公共入口 + 强制 new-controller proof + root-only domain 治理边界 + CS-2 attested participant/service 读取）。**
 > Mock 和 Centralized 是已实现后端；Substrate `Chain` 后端不在本版本中（保留配置字段）。
 >
 > **0.4.0 breaking changes:** 写请求使用 v2 签名（method/path/query/op/timestamp/nonce/canonical body）；所有 controller 变更要求 new-controller proof；`authorized_domains` 仅 root 可更新；service-scoped 锚（EmailBinding/KeyEncryption/DomainControl）强制 `service_id`；host-profile VC 签发在创建 anchor 前确认 anchor intent；participant/service 验证消费 CS-2 attested 读取。不保留旧 did-sdk/chain-sdk 兼容层或旧写请求签名。
+> **0.5.1 patch:** `examples/mini_cli.rs` 的 service bootstrap 改用 chain-owner request-auth v2；库 API 无变化。
+>
 > **0.5.0 breaking changes:** ServiceDID/IssuerDID self identity 的 `self_id` 改为稳定 ServiceID，`active_did` 可轮换；`LocalServiceIdentity`/`ServiceIdentityManager` 的本地生成、轮换、显式 key adoption API 使用 stable ServiceID，移除 `adopt_existing_keys`。不保留 ID=DID 本地状态兼容。
 > 直接升级：不保留旧 did-sdk/chain-sdk 兼容层；SD 使用 did-sdk SD v2（`sha-256-v2`）。
 >
