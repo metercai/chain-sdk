@@ -2,8 +2,8 @@
 
 | Item | Value |
 |---|---|
-| Package | `chain-sdk` `0.4.0` |
-| Base | single `did-sdk` `0.5.0` |
+| Package | `chain-sdk` `0.5.0` |
+| Base | single `did-sdk` `0.6.0` |
 | Nature | server-side Rust library (`ChainSdk` contract over Mock/Centralized backends) |
 | Backends | `Mock`, `Centralized`; the `Chain` backend is not implemented |
 | Normative | This document is the normative source for the chain-sdk public interface, role/capability gates, key namespaces, backend boundary behavior, attestation policy and service-issuance/verification integration. did-sdk-owned types, hashing, proof formats and key storage are defined by the did-sdk contract. |
@@ -407,17 +407,19 @@ Service-identity APIs:
 | API | Purpose |
 |---|---|
 | `LocalServiceIdentity::open(vault, service_state, issuer_state)` | Opens did-sdk `SelfIdentityManager`s for `service-did/` and `issuer-did/` over the host vault and state stores |
-| `LocalServiceIdentity::{generate_service_did, generate_issuer_did, list_service_dids, list_issuer_dids, find_active_service_did, find_active_issuer_did, adopt_existing_keys}` | Local DID lifecycle helpers; adopts existing vault keys only when `adopt_existing_keys` is called, returns/uses did-sdk identity values, and writes no registry entries |
+| `LocalServiceIdentity::{generate_service_did(service_id, label), generate_issuer_did(service_id, label), rotate_service_did(service_id), rotate_issuer_did(service_id), list_service_dids, list_issuer_dids, find_active_service_did, find_active_issuer_did, adopt_service_did_key(service_id, key_id, label), adopt_issuer_did_key(service_id, key_id, label)}` | Local DID lifecycle helpers using stable ServiceID as self_id; explicit key adoption, no implicit import, and no registry write |
 | `ServiceIdentityManager::new(service_dids, issuer_dids, registry)` | Runtime manager over two did-sdk identity managers; requires the correct namespaces |
 | `ServiceIdentityManager::from_vault(vault, service_state, issuer_state, registry)` | Opens both managers and wires the manager as their `SelfIdentityBindingProvider` |
 | `ServiceIdentityManager::{service_identity, active_service_dids, issuer_did}` | Read registry state; active filters require service state `Active`, binding state `Active`, role match, and current validity |
 | `ServiceIdentityManager::{verify_service_binding, local_bindings, local_verify_binding}` | Parse/verify a binding credential and its registry state; read/verify local bindings through did-sdk |
-| `ServiceIdentityManager::{generate_local_service_did, generate_local_issuer_did, adopt_existing_keys}` | Generate local DIDs through did-sdk or adopt existing vault keys; no registry write |
+| `ServiceIdentityManager::{generate_local_service_did(service_id, label), generate_local_issuer_did(service_id, label), rotate_local_service_did(service_id), rotate_local_issuer_did(service_id), adopt_local_service_did_key(service_id, key_id, label), adopt_local_issuer_did_key(service_id, key_id, label)}` | Generate/rotate local DIDs under stable ServiceID or explicitly adopt one existing key; no registry write |
 | `ServiceIdentityRegistry` | discovery `service_identity(service_id)`, attested `service_identity_attested(service_id, nonce)`, authenticated `service_identity_for_verification(service_id)`, and `verify_delegation(credential)` used by the manager |
 | `IssuerInstanceRole`, `IssuerInstance`, `IssuerSigner` | Integration types for an issuer instance; chain-sdk declares them but implements no leader election, fencing, forwarding, or issuer-signing transport |
 | `ServiceBindingState`, `ServiceInstanceBinding`, `ClientServiceBinding` | Declared binding types that are not used by the current runtime |
 
 - `ServiceIdentityManager::verify_service_binding(service_id, did, credential)` parses the JSON credential, rejects mismatched `service_id`/`subject_did`, validates the signature and time window, then delegates to the registry. Invalid JSON/fields/signature/time yield `ServiceIdentityBindingInvalid`. `CentralizedChainSdk` implements the registry: it reads the service identity from the chain service and checks active service state, binding scope, registered DID, role, authority, epoch, and validity; mismatches return `valid = false` with a reason. `ServiceIdentityNotFound` is returned for an unknown service.
+- Local ServiceDID/IssuerDID generation, rotation and adoption require a non-empty stable ServiceID; an empty ServiceID is rejected and there is no local fallback to a DID-derived identity.
+- Local `SelfIdentity` records use the stable ServiceID as `self_id`; `active_did` is the current rotatable ServiceDID or IssuerDID. The did-sdk `SelfIdentityBindingProvider` is queried with that stable ServiceID. `ServiceIdentityBinding` fields and registry semantics are unchanged. No ID=DID local-state compatibility is provided; old did-sdk SelfIdentity state must be recreated (and the service re-registered/adopted as needed).
 - Service-registry administration (registration, revocation, and authority changes) is outside chain-sdk; the manager reads and verifies what the registry provides.
 
 `SelfIdentityBinding` is the service-binding credential. Its canonical preimage is:
@@ -630,7 +632,7 @@ Defaults include `mode = "mock"`, `role = "verifier"`, `participant_id = 0`, `ca
 
 ### 8.4 Build
 
-- Rust 1.88, edition 2024, `resolver = "3"`; `did-sdk` is pinned to `0.5.0` final (tag `v0.5.0`, commit `6ee8461`). `chain-sdk` re-exports `did_sdk`, `did_sdk::keyvault_core`, and the did-sdk types named in its API.
+- Rust 1.88, edition 2024, `resolver = "3"`; `did-sdk` is pinned to `0.6.0` (tag `v0.6.0`). `chain-sdk` re-exports `did_sdk`, `did_sdk::keyvault_core`, and the did-sdk types named in its API.
 - TLS uses `reqwest` with rustls and `tokio-tungstenite` with webpki roots; `native-tls`/`openssl` are not used.
 - There is no chain/subxt dependency in this version.
 

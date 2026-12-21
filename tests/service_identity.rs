@@ -246,16 +246,45 @@ async fn manager_generates_local_service_and_issuer_dids() {
     )
     .unwrap();
     let service = manager
-        .generate_local_service_did(Some("service"))
+        .generate_local_service_did("service:base", Some("service"))
         .await
         .unwrap();
     let issuer = manager
-        .generate_local_issuer_did(Some("issuer"))
+        .generate_local_issuer_did("service:base", Some("issuer"))
         .await
         .unwrap();
     assert!(service.active_did.starts_with("did:key:"));
     assert!(issuer.active_did.starts_with("did:key:"));
     assert_ne!(service.active_did, issuer.active_did);
+    assert_eq!(service.self_id, "service:base");
+    assert_eq!(issuer.self_id, "service:base");
+    let rotated = manager
+        .rotate_local_service_did("service:base")
+        .await
+        .unwrap();
+    assert_eq!(rotated.self_id, "service:base");
+    assert_ne!(rotated.active_did, service.active_did);
+}
+
+#[tokio::test]
+async fn local_generation_requires_a_non_empty_service_id() {
+    let registry = TestRegistry {
+        identity: identity("service:base"),
+    };
+    let manager = ServiceIdentityManager::new(
+        did_manager(KeyNamespace::ServiceDid).await,
+        did_manager(KeyNamespace::IssuerDid).await,
+        Arc::new(registry),
+    )
+    .unwrap();
+    let error = manager
+        .generate_local_service_did("", Some("service"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, chain_sdk::ChainSdkError::SignerUnavailable(_)),
+        "empty ServiceID must not fall back to a DID-derived identity: {error:?}"
+    );
 }
 
 #[tokio::test]
@@ -319,9 +348,12 @@ async fn local_identity_helper_requires_explicit_adoption_and_persists_state() {
     .unwrap();
 
     assert!(helper.list_service_dids().await.unwrap().is_empty());
-    let (service, issuer) = helper.adopt_existing_keys().await.unwrap();
-    assert_eq!(service.len(), 1);
-    assert!(issuer.is_empty());
+    let service = helper
+        .adopt_service_did_key("service:base", &existing, None)
+        .await
+        .unwrap();
+    assert_eq!(service.self_id, "service:base");
+    assert!(helper.list_issuer_dids().await.unwrap().is_empty());
     assert_eq!(
         helper
             .find_active_service_did(&existing.0)

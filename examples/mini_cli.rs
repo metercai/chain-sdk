@@ -1,7 +1,7 @@
 //! `chain-sdk` 最小命令行工具。
 //!
 //! ```text
-//! mini_cli init-keys                  # 在配置的 FileKeystore 中生成两类密钥并打印 KeyId
+//! mini_cli init-keys <service_id>     # 为稳定 ServiceID 生成 ServiceDID 等密钥并打印 KeyId
 //! mini_cli health                     # health_check
 //! mini_cli get-anchor <anchor_id>     # 查询锚定
 //! mini_cli create-anchor <type> <payload_hash> [valid_until]
@@ -39,7 +39,12 @@ async fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "health".to_string());
     match command.as_str() {
-        "init-keys" => init_keys().await,
+        "init-keys" => {
+            let service_id = args
+                .next()
+                .ok_or_else(|| "usage: mini_cli init-keys <service_id>".to_string())?;
+            init_keys(&service_id).await
+        }
         "bootstrap-service" => {
             let endpoint = args.next().ok_or_else(|| {
                 "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id>".to_string()
@@ -137,7 +142,7 @@ async fn open_local_identity(
     .map_err(|error| error.to_string())
 }
 
-async fn init_keys() -> Result<(), String> {
+async fn init_keys(service_id: &str) -> Result<(), String> {
     let config = resolve_config(ConfigOverrides {
         role: Some("issuer".into()),
         ..Default::default()
@@ -158,7 +163,7 @@ async fn init_keys() -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
     let service = identity_manager
-        .generate_service_did(Some("m3-gateway-service"))
+        .generate_service_did(service_id, Some("m3-gateway-service"))
         .await
         .map_err(|error| error.to_string())?;
 
@@ -196,10 +201,30 @@ async fn bootstrap_service(
         .ok_or_else(|| "operator key must be chain-account/<SS58>".to_string())?
         .to_string();
     let manager = open_local_identity(&config, vault.clone()).await?;
-    manager
-        .adopt_existing_keys()
+    if manager
+        .list_service_dids()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+        .is_empty()
+    {
+        let keys = vault
+            .list_keys(Some(KeyNamespace::ServiceDid))
+            .await
+            .map_err(|error| error.to_string())?;
+        match keys.as_slice() {
+            [key] => {
+                manager
+                    .adopt_service_did_key(service_id, key, Some("mini-cli-service"))
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            [] => return Err("no service-did key in the vault; run init-keys first".to_string()),
+            _ => return Err(
+                "multiple service-did keys exist without managed state; configure an explicit key"
+                    .to_string(),
+            ),
+        }
+    }
     let service = manager
         .list_service_dids()
         .await

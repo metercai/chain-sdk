@@ -8,9 +8,9 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use did_sdk::keyvault_core::KeyNamespace;
 use did_sdk::keyvault_core::KeyVault;
 use did_sdk::keyvault_core::crypto::{sr25519, ss58_to_account_id};
+use did_sdk::keyvault_core::{KeyId, KeyNamespace};
 use did_sdk::{
     SelfIdentity as DidSelfIdentity, SelfIdentityBindingProvider, SelfIdentityBindingVerification,
     SelfIdentityBindingView, SelfIdentityManager, SelfIdentityStateStore,
@@ -296,8 +296,8 @@ pub trait ServiceIdentityRegistry: Send + Sync {
 ///
 /// This is the service bootstrap facade for hosts such as AIMail's gateway.
 /// It owns persistence through host-supplied state stores and never imports
-/// vault keys implicitly; call [`LocalServiceIdentity::adopt_existing_keys`]
-/// explicitly when adopting a pre-existing KeyVault namespace.
+/// vault keys implicitly; call the explicit adoption methods when adopting a
+/// pre-existing KeyVault namespace.
 pub struct LocalServiceIdentity {
     service_dids: Arc<SelfIdentityManager>,
     issuer_dids: Arc<SelfIdentityManager>,
@@ -328,21 +328,30 @@ impl LocalServiceIdentity {
         })
     }
 
-    /// Explicitly adopt keys already present in the two vault namespaces.
-    pub async fn adopt_existing_keys(
+    /// Explicitly adopt one existing ServiceDID key under a stable ServiceID.
+    pub async fn adopt_service_did_key(
         &self,
-    ) -> Result<(Vec<DidSelfIdentity>, Vec<DidSelfIdentity>), ChainSdkError> {
-        let service = self
-            .service_dids
-            .import_existing_keys()
+        service_id: &str,
+        key_id: &KeyId,
+        label: Option<&str>,
+    ) -> Result<DidSelfIdentity, ChainSdkError> {
+        self.service_dids
+            .adopt_key(service_id, key_id, label)
             .await
-            .map_err(crate::did_adapter::map_did_err)?;
-        let issuer = self
-            .issuer_dids
-            .import_existing_keys()
+            .map_err(crate::did_adapter::map_did_err)
+    }
+
+    /// Explicitly adopt one existing IssuerDID key under a stable ServiceID.
+    pub async fn adopt_issuer_did_key(
+        &self,
+        service_id: &str,
+        key_id: &KeyId,
+        label: Option<&str>,
+    ) -> Result<DidSelfIdentity, ChainSdkError> {
+        self.issuer_dids
+            .adopt_key(service_id, key_id, label)
             .await
-            .map_err(crate::did_adapter::map_did_err)?;
-        Ok((service, issuer))
+            .map_err(crate::did_adapter::map_did_err)
     }
 
     /// List all managed ServiceDID identities.
@@ -385,24 +394,48 @@ impl LocalServiceIdentity {
         }))
     }
 
-    /// Generate and persist a ServiceDID.
+    /// Generate and persist the initial ServiceDID for a stable ServiceID.
     pub async fn generate_service_did(
         &self,
+        service_id: &str,
         label: Option<&str>,
     ) -> Result<DidSelfIdentity, ChainSdkError> {
         self.service_dids
-            .generate(label)
+            .create(service_id, label)
             .await
             .map_err(crate::did_adapter::map_did_err)
     }
 
-    /// Generate and persist an IssuerDID.
+    /// Generate and persist the initial IssuerDID for a stable ServiceID.
     pub async fn generate_issuer_did(
         &self,
+        service_id: &str,
         label: Option<&str>,
     ) -> Result<DidSelfIdentity, ChainSdkError> {
         self.issuer_dids
-            .generate(label)
+            .create(service_id, label)
+            .await
+            .map_err(crate::did_adapter::map_did_err)
+    }
+
+    /// Rotate the local ServiceDID while preserving its stable ServiceID.
+    pub async fn rotate_service_did(
+        &self,
+        service_id: &str,
+    ) -> Result<DidSelfIdentity, ChainSdkError> {
+        self.service_dids
+            .rotate(service_id)
+            .await
+            .map_err(crate::did_adapter::map_did_err)
+    }
+
+    /// Rotate the local IssuerDID while preserving its stable ServiceID.
+    pub async fn rotate_issuer_did(
+        &self,
+        service_id: &str,
+    ) -> Result<DidSelfIdentity, ChainSdkError> {
+        self.issuer_dids
+            .rotate(service_id)
             .await
             .map_err(crate::did_adapter::map_did_err)
     }
@@ -599,24 +632,82 @@ impl ServiceIdentityManager {
         self.registry.verify_delegation(credential).await
     }
 
-    /// Generate a local ServiceDID through did-sdk.
+    /// Generate the initial local ServiceDID for a stable ServiceID.
     pub async fn generate_local_service_did(
         &self,
+        service_id: &str,
         label: Option<&str>,
     ) -> Result<DidSelfIdentity, ChainSdkError> {
-        self.service_dids.generate(label).await.map_err(|error| {
-            ChainSdkError::SignerUnavailable(format!("local ServiceDID generation: {error}"))
+        self.service_dids
+            .create(service_id, label)
+            .await
+            .map_err(|error| {
+                ChainSdkError::SignerUnavailable(format!("local ServiceDID generation: {error}"))
+            })
+    }
+
+    /// Generate the initial local IssuerDID for a stable ServiceID.
+    pub async fn generate_local_issuer_did(
+        &self,
+        service_id: &str,
+        label: Option<&str>,
+    ) -> Result<DidSelfIdentity, ChainSdkError> {
+        self.issuer_dids
+            .create(service_id, label)
+            .await
+            .map_err(|error| {
+                ChainSdkError::SignerUnavailable(format!("local IssuerDID generation: {error}"))
+            })
+    }
+
+    /// Rotate the local ServiceDID without changing the stable ServiceID.
+    pub async fn rotate_local_service_did(
+        &self,
+        service_id: &str,
+    ) -> Result<DidSelfIdentity, ChainSdkError> {
+        self.service_dids.rotate(service_id).await.map_err(|error| {
+            ChainSdkError::SignerUnavailable(format!("local ServiceDID rotation: {error}"))
         })
     }
 
-    /// Generate a local IssuerDID through did-sdk.
-    pub async fn generate_local_issuer_did(
+    /// Rotate the local IssuerDID without changing the stable ServiceID.
+    pub async fn rotate_local_issuer_did(
         &self,
+        service_id: &str,
+    ) -> Result<DidSelfIdentity, ChainSdkError> {
+        self.issuer_dids.rotate(service_id).await.map_err(|error| {
+            ChainSdkError::SignerUnavailable(format!("local IssuerDID rotation: {error}"))
+        })
+    }
+
+    /// Explicitly adopt an existing ServiceDID key under a stable ServiceID.
+    pub async fn adopt_local_service_did_key(
+        &self,
+        service_id: &str,
+        key_id: &KeyId,
         label: Option<&str>,
     ) -> Result<DidSelfIdentity, ChainSdkError> {
-        self.issuer_dids.generate(label).await.map_err(|error| {
-            ChainSdkError::SignerUnavailable(format!("local IssuerDID generation: {error}"))
-        })
+        self.service_dids
+            .adopt_key(service_id, key_id, label)
+            .await
+            .map_err(|error| {
+                ChainSdkError::SignerUnavailable(format!("local ServiceDID adoption: {error}"))
+            })
+    }
+
+    /// Explicitly adopt an existing IssuerDID key under a stable ServiceID.
+    pub async fn adopt_local_issuer_did_key(
+        &self,
+        service_id: &str,
+        key_id: &KeyId,
+        label: Option<&str>,
+    ) -> Result<DidSelfIdentity, ChainSdkError> {
+        self.issuer_dids
+            .adopt_key(service_id, key_id, label)
+            .await
+            .map_err(|error| {
+                ChainSdkError::SignerUnavailable(format!("local IssuerDID adoption: {error}"))
+            })
     }
 
     /// Read binding views through the wired did-sdk provider.
@@ -641,19 +732,6 @@ impl ServiceIdentityManager {
             .verify_binding(self_id, did, credential)
             .await
             .map_err(crate::did_adapter::map_did_err)
-    }
-
-    /// Import keys already present in the shared vault into did-sdk state.
-    pub async fn adopt_existing_keys(&self) -> Result<(), ChainSdkError> {
-        self.service_dids
-            .import_existing_keys()
-            .await
-            .map_err(crate::did_adapter::map_did_err)?;
-        self.issuer_dids
-            .import_existing_keys()
-            .await
-            .map_err(crate::did_adapter::map_did_err)?;
-        Ok(())
     }
 }
 
