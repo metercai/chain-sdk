@@ -339,9 +339,12 @@ async fn signed_post(
     vault: &Arc<dyn KeyVault>,
 ) -> Result<Value, String> {
     let canonical = chain_sdk::canonical_json(body).map_err(|error| error.to_string())?;
-    let mut payload = operation.as_bytes().to_vec();
-    payload.push(b'\n');
-    payload.extend_from_slice(&canonical);
+    let timestamp = chain_sdk::request_auth::current_request_timestamp();
+    let nonce =
+        chain_sdk::request_auth::generate_request_nonce().map_err(|error| error.to_string())?;
+    let payload = chain_sdk::request_auth::request_signing_input(
+        "POST", path, operation, timestamp, &nonce, &canonical,
+    );
     let signature = vault
         .sign_checked(
             operator_key,
@@ -355,6 +358,15 @@ async fn signed_post(
     let response = client
         .post(url)
         .header("content-type", "application/json")
+        .header(
+            chain_sdk::request_auth::HEADER_VERSION,
+            chain_sdk::request_auth::REQUEST_AUTH_VERSION,
+        )
+        .header(
+            chain_sdk::request_auth::HEADER_TIMESTAMP,
+            timestamp.to_string(),
+        )
+        .header(chain_sdk::request_auth::HEADER_NONCE, nonce)
         .header("x-chain-op", operation)
         .header("x-chain-signer", format!("chain-account/{operator}"))
         .header("x-chain-signature", hex::encode(signature.0))
