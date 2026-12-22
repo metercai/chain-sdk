@@ -7,10 +7,17 @@
 | Nature | server-side Rust library (`ChainSdk` contract over Mock/Centralized backends) |
 | Backends | `Mock`, `Centralized`; the `Chain` backend is not implemented |
 | Normative | This document is the normative source for the chain-sdk public interface, role/capability gates, key namespaces, backend boundary behavior, attestation policy and service-issuance/verification integration. did-sdk-owned types, hashing, proof formats and key storage are defined by the did-sdk contract. |
+| Trust model | [Trusted-Service-Environment.md](https://github.com/metercai/chain-owner/blob/main/docs/guides/Trusted-Service-Environment.md) is authoritative for the cross-contract concepts of Principal, Key, Role, Credential, Anchor, VC and Proof. This contract remains authoritative for the chain-sdk interface. |
 
 ## Related contract
 
 [DidSdk Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) is the normative contract for the `did-sdk` base that this library builds on: DID methods, VC wallet/storage, `VerifiableCredential`/`VerifiablePresentation`/`Disclosure`, `VerificationReason`, VC/SD hashing and signing inputs, `KeyVault`/`keyvault-core`, `self-identity` (`SelfIdentityManager`), the did-sdk `SelfIdentityBindingProvider`, and the shared anchor evidence verification layer (`AnchorRecord`/`AttestedAnchor`/`TrustAnchorStore` and the G8 proof, lifecycle and VC-binding checks).
+
+**Trust-model position.** `ServiceID` and `participant_id` are stable Principal identifiers in
+the chain-owner model; a `ServiceDID`, `IssuerDID` or `controller_did` is a key expression. Anchor
+records are public minimal Credentials, service/participant records are authoritative state, and
+G8 attestations are Proofs. This contract consumes those model inputs through explicit APIs but
+does not redefine their cross-contract meaning.
 
 ---
 
@@ -52,6 +59,10 @@ There is one did-sdk base for both user-side and service-side use. chain-sdk is 
 | `Issuer` | every `Verifier` read, plus anchor writes, self-management, participant assertion signing, and SD issuance | yes; `chain-account/` plus `participant-did/` (or `issuer-did/`) |
 
 `Verifier ⊂ Issuer`: there is no signing-capable role that cannot verify. The configured `role` accepts `verifier` and `issuer` only.
+
+`SdkRole` is a local runtime capability selection, not a Principal class and not a W3C
+Credential issuer/verifier role. `ChainRole` below is registry data about a Participant;
+`ServiceDidRole` is a binding role. The context of each Role is defined in the trust model.
 
 ### 2.2 Chain-derived role: `ChainRole`
 
@@ -422,6 +433,12 @@ Service-identity APIs:
 - Local `SelfIdentity` records use the stable ServiceID as `self_id`; `active_did` is the current rotatable ServiceDID or IssuerDID. The did-sdk `SelfIdentityBindingProvider` is queried with that stable ServiceID. `ServiceIdentityBinding` fields and registry semantics are unchanged. No ID=DID local-state compatibility is provided; old did-sdk SelfIdentity state must be recreated (and the service re-registered/adopted as needed).
 - Service-registry administration (registration, revocation, and authority changes) is outside chain-sdk; the manager reads and verifies what the registry provides.
 
+In trust-model terms, `ServiceID` is the stable Service/Principal identifier; `ServiceDID` and
+`IssuerDID` are current key expressions. `ServiceIdentity` and service-binding records are
+authority state; `SelfIdentityBinding` is a non-W3C Credential verified by the registry; G8
+attestations are Proofs over those records, not Credentials. Chain-sdk does not become a
+Principal or authority by verifying them.
+
 `SelfIdentityBinding` is the service-binding credential. Its canonical preimage is:
 
 ```text
@@ -461,6 +478,11 @@ configured as `attestation_trust_root`; when present it must decode as a did:key
 requires updating the pinned value. The signer is external to chain-sdk. The shared did-sdk
 verifier also exposes a source-bound multi-root `TrustAnchorStore` for client hosts; chain-sdk's
 single-endpoint service configuration continues to use one configured root in this release.
+
+`AnchorRecord` is the Anchor Credential and `proof` is the G8 Proof over its exact JSON;
+verification of the proof, lifecycle and VC binding is not by itself complete VC acceptance.
+Issuer-participant authority, service binding and any `credentialStatus`/policy checks remain
+separate steps.
 
 Centered on this:
 
