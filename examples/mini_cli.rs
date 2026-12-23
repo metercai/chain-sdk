@@ -5,7 +5,7 @@
 //! mini_cli health                     # health_check
 //! mini_cli get-anchor <anchor_id>     # 查询锚定
 //! mini_cli create-anchor <type> <payload_hash> [valid_until]
-//! mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id>
+//! mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>
 //! ```
 //!
 //! 配置解析顺序见 `docs/ChainSdk-Interface-Contract.md` §8；可用
@@ -15,11 +15,16 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use chain_sdk::config::{ChainSdkConfig, ConfigOverrides, build_key_vault, resolve_config};
 use chain_sdk::did_sdk::FileSelfIdentityStateStore;
-use chain_sdk::{
-    AnchorType, LocalServiceIdentity, SelfIdentityBinding, ServiceDidRole, build_chain_sdk,
+use chain_sdk::did_sdk::host::{HostContext, HostRuntime};
+use chain_sdk::did_sdk::provider::{
+    ServiceIdentityBindingAuthoritySigner, ServiceIdentityBindingClaims,
+    issue_service_identity_binding,
 };
+use chain_sdk::{AnchorType, LocalServiceIdentity, ServiceDidRole, build_chain_sdk};
+use did_sdk::DidSdkError;
 use did_sdk::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
@@ -47,18 +52,28 @@ async fn run() -> Result<(), String> {
         }
         "bootstrap-service" => {
             let endpoint = args.next().ok_or_else(|| {
-                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id>".to_string()
+                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
             })?;
             let service_id = args.next().ok_or_else(|| {
-                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id>".to_string()
+                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
             })?;
             let issuer_did = args.next().ok_or_else(|| {
-                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id>".to_string()
+                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
             })?;
             let operator_key = args.next().ok_or_else(|| {
-                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id>".to_string()
+                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
             })?;
-            bootstrap_service(&endpoint, &service_id, &issuer_did, &operator_key).await
+            let host_home = args.next().ok_or_else(|| {
+                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
+            })?;
+            bootstrap_service(
+                &endpoint,
+                &service_id,
+                &issuer_did,
+                &operator_key,
+                &host_home,
+            )
+            .await
         }
         "health" => {
             let sdk = sdk()?;
@@ -166,6 +181,10 @@ async fn init_keys(service_id: &str) -> Result<(), String> {
         .generate_service_did(service_id, Some("m3-gateway-service"))
         .await
         .map_err(|error| error.to_string())?;
+    let issuer = identity_manager
+        .generate_issuer_did(service_id, Some("m3-gateway-issuer"))
+        .await
+        .map_err(|error| error.to_string())?;
 
     tracing::info!(
         path = %config.key_vault.path.display(),
@@ -176,6 +195,8 @@ async fn init_keys(service_id: &str) -> Result<(), String> {
     println!("participant_did = \"{}\"", did_key.0);
     println!("service_did = \"{}\"", service.key_id.0);
     println!("service_identity_did = \"{}\"", service.active_did);
+    println!("issuer_did_key = \"{}\"", issuer.key_id.0);
+    println!("issuer_did = \"{}\"", issuer.active_did);
     let _ = config
         .resolved_password
         .as_ref()
@@ -183,11 +204,60 @@ async fn init_keys(service_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+struct OperatorServiceBindingAuthority {
+    authority: String,
+    operator_key: KeyId,
+    vault: Arc<dyn KeyVault>,
+}
+
+#[async_trait]
+impl ServiceIdentityBindingAuthoritySigner for OperatorServiceBindingAuthority {
+    fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    async fn sign_service_identity_binding_claims(
+        &self,
+        signing_input: &[u8],
+    ) -> Result<Vec<u8>, DidSdkError> {
+        let signature = self
+            .vault
+            .sign_checked(
+                &self.operator_key,
+                signing_input,
+                KeyNamespace::ChainAccount,
+                KeyAlgorithm::Sr25519,
+            )
+            .await
+            .map_err(|error| DidSdkError::SigningFailed(error.to_string()))?;
+        Ok(signature.0)
+    }
+}
+
+async fn open_fixture_host(host_home: &str) -> Result<(HostRuntime, HostContext), String> {
+    let home = std::path::PathBuf::from(host_home);
+    std::fs::create_dir_all(&home)
+        .map_err(|error| format!("create fixture Host home {}: {error}", home.display()))?;
+    let state = home.join(".aimail-host").join("host-state.json");
+    let runtime = if state.exists() {
+        HostRuntime::open_main(&home)
+            .await
+            .map_err(|error| format!("open fixture Host at {}: {error}", home.display()))?
+    } else {
+        HostRuntime::initialize_main(&home)
+            .await
+            .map_err(|error| format!("initialize fixture Host at {}: {error}", home.display()))?
+    };
+    let context = runtime.context();
+    Ok((runtime, context))
+}
+
 async fn bootstrap_service(
     endpoint: &str,
     service_id: &str,
     issuer_did: &str,
     operator_key_id: &str,
+    host_home: &str,
 ) -> Result<(), String> {
     let config = resolve_config(ConfigOverrides {
         role: Some("issuer".into()),
@@ -232,6 +302,12 @@ async fn bootstrap_service(
         .into_iter()
         .find(|identity| identity.state == chain_sdk::did_sdk::SelfIdentityState::Active)
         .ok_or_else(|| "no service-did key in the vault; run init-keys first".to_string())?;
+    let (_host_runtime, host_context) = open_fixture_host(host_home).await?;
+    let authority = OperatorServiceBindingAuthority {
+        authority: operator.clone(),
+        operator_key: operator_key.clone(),
+        vault: vault.clone(),
+    };
     let client = reqwest::Client::new();
     signed_post(
         &client,
@@ -244,7 +320,7 @@ async fn bootstrap_service(
         &vault,
     )
     .await?;
-    for (did, role, subject_kind, roles) in [
+    for (did, role, binding_target, roles) in [
         (
             issuer_did.to_string(),
             ServiceDidRole::Issuer,
@@ -258,16 +334,33 @@ async fn bootstrap_service(
             vec!["service".to_string()],
         ),
     ] {
-        let credential = signed_binding(
-            service_id,
-            &did,
-            subject_kind,
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_secs();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_nanos();
+        let claims = ServiceIdentityBindingClaims {
+            binding_id: format!("m3-{binding_target}-{now}-{nonce}"),
+            service_id: service_id.to_string(),
+            subject_did: did.clone(),
+            binding_target: binding_target.to_string(),
             roles,
-            &operator,
-            &operator_key,
-            &vault,
-        )
-        .await?;
+            scope_kind: "system".into(),
+            scope_id: service_id.to_string(),
+            authority_kind: "chain_account".into(),
+            authority: operator.clone(),
+            issued_at: now,
+            valid_from: now.max(1),
+            valid_until: None,
+            epoch: 1,
+            issuer_host: host_context.host_ref(),
+        };
+        let credential = issue_service_identity_binding(&host_context, &authority, claims)
+            .await
+            .map_err(|error| error.to_string())?;
         let path = format!("/services/{service_id}/dids");
         signed_post(
             &client,
@@ -282,49 +375,6 @@ async fn bootstrap_service(
         .await?;
     }
     Ok(())
-}
-
-async fn signed_binding(
-    service_id: &str,
-    subject_did: &str,
-    subject_kind: &str,
-    roles: Vec<String>,
-    authority: &str,
-    authority_key: &KeyId,
-    vault: &Arc<dyn KeyVault>,
-) -> Result<SelfIdentityBinding, String> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_secs();
-    let mut binding = SelfIdentityBinding {
-        version: 1,
-        binding_id: format!("m3-{subject_kind}-{now}-{subject_did}"),
-        service_id: service_id.to_string(),
-        subject_did: subject_did.to_string(),
-        subject_kind: subject_kind.to_string(),
-        roles,
-        scope_kind: "system".into(),
-        scope_id: service_id.to_string(),
-        authority_kind: "chain_account".into(),
-        authority: authority.to_string(),
-        issued_at: now,
-        valid_from: 0,
-        valid_until: None,
-        epoch: 1,
-        signature: String::new(),
-    };
-    let signature = vault
-        .sign_checked(
-            authority_key,
-            binding.canonical_preimage().as_bytes(),
-            KeyNamespace::ChainAccount,
-            KeyAlgorithm::Sr25519,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    binding.signature = hex::encode(signature.0);
-    Ok(binding)
 }
 
 #[allow(clippy::too_many_arguments)]
