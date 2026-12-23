@@ -253,9 +253,9 @@ pub trait SelectiveDisclosure: Send + Sync {
 | Type | Fields / values |
 |---|---|
 | `ParticipantRecord` | `participant_id: u32`, `controller_did: String`, `operator: String` (SS58), `chain_role: ChainRole`, `business_types: Vec<BusinessType>`, `authorized_domains: Vec<String>`, `active: bool` |
-| `AnchorRecord` | `anchor_id`, `anchor_type: AnchorType`, `submitter_id: u32`, `issuer_did: String`, `delegated_by_did: Option<String>`, `payload_hash: String`, `revoked: bool`, `created_at: u64`, `valid_until: u64`, `subject: Option<AnchorSubject>`, `public_payload: Option<serde_json::Value>`, `service_id: Option<String>` |
+| `AnchorRecord` | `anchor_id`, `anchor_type: AnchorType`, `submitter_id: u32`, `issuer_did: String`, `delegated_by_did: Option<String>`, `payload_hash: String`, `revoked: bool`, `created_at: u64`, `valid_until: u64`, `subject: Option<AnchorSubject>`, `public_payload: Option<serde_json::Value>`, `service_id: Option<String>`, and optional host-grounded profile evidence (`profile`, `issuer_host`, `issuer_host_proof`, `subject_host`) |
 | `AnchorSummary` | public subject-scoped projection: `anchor_id`, `anchor_type`, `issuer_did`, `payload_hash`, `revoked`, `created_at`, `valid_until`, `subject`, `public_payload` (no submitter/delegation/service fields) |
-| `AnchorCreateOptions` | `subject: Option<AnchorSubject>`, `public_payload: Option<serde_json::Value>`, `service_id: Option<String>`, `idempotency_key: Option<String>` |
+| `AnchorCreateOptions` | `subject: Option<AnchorSubject>`, `public_payload: Option<serde_json::Value>`, `service_id: Option<String>`, `idempotency_key: Option<String>`, `profile: Option<String>`, `issuer_host: Option<HostRef>`, `issuer_host_proof: Option<HostExecutionProof>`, `subject_host: Option<String>` |
 | `AnchorSubject` | `Email(String)`, `Domain(String)`, or `Host(String)`; JSON `{"kind":"Email|Domain|Host","value":"..."}`; Host carries a HostID |
 | `HostIdentityAnchor` | did-sdk Host-signed Host currentness/capability evidence; re-exported for `register_host_identity_anchor` |
 | `HostIdentityAnchorRegistration` | chain-sdk result: `anchor_id` plus chain-owner G8 `AttestedAnchor` over the stored record |
@@ -295,9 +295,15 @@ maps that code to `ChainSdkError::InvalidArgument`.
 
 `AnchorRecord`, `AnchorSubject`, `AnchorType`, `AnchorProof`, `AttestedAnchor`,
 `AnchorProfileClass`, `HostIdentityAnchor`, `HostIdentityAnchorRegistration`, `HostBindingClaims`,
-`HostExecutionProof`, `PrincipalHostBinding`, `AttestedHostIdentityStatus`, `HostContext` and
-`HostRuntime` are re-exported from did-sdk and have one owner. `AnchorSummary` and
+`HostExecutionProof`, `HostRef`, `PrincipalHostBinding`, `AttestedHostIdentityStatus`,
+`HostContext` and `HostRuntime` are re-exported from did-sdk and have one owner. `AnchorSummary` and
 `AnchorCreateOptions` remain chain-sdk service-side types.
+
+For the host-grounded core Anchor profiles (`anchor.email-binding/v1`,
+`anchor.key-encryption/v1`, `anchor.domain-control/v1`), callers MUST set the four host evidence
+options. Chain-sdk forwards them unchanged to chain-owner, which stores them in `AnchorRecord` and
+includes them in the G8 attestation. Chain-owner does not decide their trust; clients verify the
+stored Host proof/profile with did-sdk `verify_hosted_anchor_claim`.
 
 The opt-in `development-chain-owner-roots` Cargo feature forwards
 `did-sdk/development-chain-owner-roots`, compiling the public chain-owner fixture root for
