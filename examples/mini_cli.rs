@@ -1,12 +1,21 @@
 //! `chain-sdk` 最小命令行工具。
 //!
 //! ```text
-//! mini_cli init-keys <service_id>     # 为稳定 ServiceID 生成 ServiceDID 等密钥并打印 KeyId
+//! mini_cli init-keys <service_id>     # 为稳定 ServiceID 生成 ServiceDID/IssuerDID 等密钥并打印 KeyId
 //! mini_cli health                     # health_check
 //! mini_cli get-anchor <anchor_id>     # 查询锚定
 //! mini_cli create-anchor <type> <payload_hash> [valid_until]
 //! mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>
+//! mini_cli register-service <endpoint> <service_id> <operator_key_id>
+//! mini_cli register-service-dids <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>
+//! mini_cli enroll-gateway-host <service_id> <host_home> <authority_did>
 //! ```
+//!
+//! `enroll-gateway-host` resolves the Gateway chain-sdk actor from `CHAIN_SDK_CONFIG_FILE`
+//! (centralized issuer config for the Gateway participant). With chain-owner
+//! `[host_bindings].enabled`, use register-service -> enroll-gateway-host ->
+//! register-service-dids; `bootstrap-service` remains the combined path for host-bindings-
+//! disabled fixtures.
 //!
 //! 配置解析顺序见 `docs/ChainSdk-Interface-Contract.md` §8；可用
 //! `CHAIN_SDK_HOME` / `CHAIN_SDK_CONFIG_FILE` / 环境变量覆盖。
