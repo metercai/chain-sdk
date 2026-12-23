@@ -18,14 +18,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use chain_sdk::config::{ChainSdkConfig, ConfigOverrides, build_key_vault, resolve_config};
 use chain_sdk::did_sdk::FileSelfIdentityStateStore;
-use chain_sdk::did_sdk::host::{HostContext, HostRuntime};
+use chain_sdk::did_sdk::host::{
+    HostBindingAuthorityVerifier, HostBindingError, HostBindingState, HostContext, HostRuntime,
+    accept_principal_host_binding,
+};
 use chain_sdk::did_sdk::provider::{
     ServiceIdentityBindingAuthoritySigner, ServiceIdentityBindingClaims,
     issue_service_identity_binding,
 };
-use chain_sdk::{AnchorType, LocalServiceIdentity, ServiceDidRole, build_chain_sdk};
-use did_sdk::DidSdkError;
+use chain_sdk::{
+    AnchorType, LocalServiceIdentity, PrincipalHostBinding, ServiceDidRole, build_chain_sdk,
+};
 use did_sdk::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
+use did_sdk::{DidSdkError, SelfIdentity};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 
@@ -75,6 +80,61 @@ async fn run() -> Result<(), String> {
             )
             .await
         }
+        "register-service" => {
+            let endpoint = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service <endpoint> <service_id> <operator_key_id>"
+                    .to_string()
+            })?;
+            let service_id = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service <endpoint> <service_id> <operator_key_id>"
+                    .to_string()
+            })?;
+            let operator_key = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service <endpoint> <service_id> <operator_key_id>"
+                    .to_string()
+            })?;
+            register_service_command(&endpoint, &service_id, &operator_key).await
+        }
+        "register-service-dids" => {
+            let endpoint = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service-dids <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
+            })?;
+            let service_id = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service-dids <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
+            })?;
+            let issuer_did = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service-dids <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
+            })?;
+            let operator_key = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service-dids <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
+            })?;
+            let host_home = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service-dids <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
+            })?;
+            register_service_dids_command(
+                &endpoint,
+                &service_id,
+                &issuer_did,
+                &operator_key,
+                &host_home,
+            )
+            .await
+        }
+        "enroll-gateway-host" => {
+            let service_id = args.next().ok_or_else(|| {
+                "usage: mini_cli enroll-gateway-host <service_id> <host_home> <authority_did>"
+                    .to_string()
+            })?;
+            let host_home = args.next().ok_or_else(|| {
+                "usage: mini_cli enroll-gateway-host <service_id> <host_home> <authority_did>"
+                    .to_string()
+            })?;
+            let authority = args.next().ok_or_else(|| {
+                "usage: mini_cli enroll-gateway-host <service_id> <host_home> <authority_did>"
+                    .to_string()
+            })?;
+            enroll_gateway_host(&service_id, &host_home, &authority).await
+        }
         "health" => {
             let sdk = sdk()?;
             let health = sdk
@@ -118,6 +178,7 @@ async fn run() -> Result<(), String> {
         "help" | "--help" | "-h" => {
             println!(
                 "mini_cli <init-keys|health|get-anchor|create-anchor|bootstrap-service>\n\
+                 mini_cli <register-service|register-service-dids|enroll-gateway-host>\n\
                  env: CHAIN_SDK_HOME, CHAIN_SDK_CONFIG_FILE, CHAIN_SDK_MODE, CHAIN_SDK_ROLE, ..."
             );
             Ok(())
@@ -252,13 +313,9 @@ async fn open_fixture_host(host_home: &str) -> Result<(HostRuntime, HostContext)
     Ok((runtime, context))
 }
 
-async fn bootstrap_service(
-    endpoint: &str,
-    service_id: &str,
-    issuer_did: &str,
+async fn operator_context(
     operator_key_id: &str,
-    host_home: &str,
-) -> Result<(), String> {
+) -> Result<(ChainSdkConfig, Arc<dyn KeyVault>, String, KeyId), String> {
     let config = resolve_config(ConfigOverrides {
         role: Some("issuer".into()),
         ..Default::default()
@@ -270,7 +327,15 @@ async fn bootstrap_service(
         .strip_prefix("chain-account/")
         .ok_or_else(|| "operator key must be chain-account/<SS58>".to_string())?
         .to_string();
-    let manager = open_local_identity(&config, vault.clone()).await?;
+    Ok((config, vault, operator, operator_key))
+}
+
+async fn open_service_identity(
+    config: &ChainSdkConfig,
+    vault: Arc<dyn KeyVault>,
+    service_id: &str,
+) -> Result<SelfIdentity, String> {
+    let manager = open_local_identity(config, vault.clone()).await?;
     if manager
         .list_service_dids()
         .await
@@ -289,37 +354,62 @@ async fn bootstrap_service(
                     .map_err(|error| error.to_string())?;
             }
             [] => return Err("no service-did key in the vault; run init-keys first".to_string()),
-            _ => return Err(
-                "multiple service-did keys exist without managed state; configure an explicit key"
-                    .to_string(),
-            ),
+            _ => {
+                return Err(
+                    "multiple service-did keys exist without managed state; configure an explicit key"
+                        .to_string(),
+                );
+            }
         }
     }
-    let service = manager
+    manager
         .list_service_dids()
         .await
         .map_err(|error| error.to_string())?
         .into_iter()
         .find(|identity| identity.state == chain_sdk::did_sdk::SelfIdentityState::Active)
-        .ok_or_else(|| "no service-did key in the vault; run init-keys first".to_string())?;
-    let (_host_runtime, host_context) = open_fixture_host(host_home).await?;
-    let authority = OperatorServiceBindingAuthority {
-        authority: operator.clone(),
-        operator_key: operator_key.clone(),
-        vault: vault.clone(),
-    };
-    let client = reqwest::Client::new();
+        .ok_or_else(|| "no service-did key in the vault; run init-keys first".to_string())
+}
+
+async fn register_service_record(
+    client: &reqwest::Client,
+    endpoint: &str,
+    service_id: &str,
+    operator: &str,
+    operator_key: &KeyId,
+    vault: &Arc<dyn KeyVault>,
+) -> Result<(), String> {
     signed_post(
-        &client,
+        client,
         endpoint,
         "register_service",
         "/services",
         &json!({"service_id": service_id, "service_kind": "base_gateway"}),
-        &operator,
-        &operator_key,
-        &vault,
+        operator,
+        operator_key,
+        vault,
     )
     .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn register_service_dids_impl(
+    client: &reqwest::Client,
+    endpoint: &str,
+    service_id: &str,
+    issuer_did: &str,
+    service: &SelfIdentity,
+    operator: &str,
+    operator_key: &KeyId,
+    vault: &Arc<dyn KeyVault>,
+    host_context: &HostContext,
+) -> Result<(), String> {
+    let authority = OperatorServiceBindingAuthority {
+        authority: operator.to_string(),
+        operator_key: operator_key.clone(),
+        vault: vault.clone(),
+    };
     for (did, role, binding_target, roles) in [
         (
             issuer_did.to_string(),
@@ -351,29 +441,196 @@ async fn bootstrap_service(
             scope_kind: "system".into(),
             scope_id: service_id.to_string(),
             authority_kind: "chain_account".into(),
-            authority: operator.clone(),
+            authority: operator.to_string(),
             issued_at: now,
             valid_from: now.max(1),
             valid_until: None,
             epoch: 1,
             issuer_host: host_context.host_ref(),
         };
-        let credential = issue_service_identity_binding(&host_context, &authority, claims)
+        let credential = issue_service_identity_binding(host_context, &authority, claims)
             .await
             .map_err(|error| error.to_string())?;
         let path = format!("/services/{service_id}/dids");
         signed_post(
-            &client,
+            client,
             endpoint,
             "register_service_did",
             &path,
             &json!({"did": did, "role": role, "credential": credential}),
-            &operator,
-            &operator_key,
-            &vault,
+            operator,
+            operator_key,
+            vault,
         )
         .await?;
     }
+    Ok(())
+}
+
+async fn register_service_command(
+    endpoint: &str,
+    service_id: &str,
+    operator_key_id: &str,
+) -> Result<(), String> {
+    let (_config, vault, operator, operator_key) = operator_context(operator_key_id).await?;
+    let client = reqwest::Client::new();
+    register_service_record(
+        &client,
+        endpoint,
+        service_id,
+        &operator,
+        &operator_key,
+        &vault,
+    )
+    .await
+}
+
+async fn register_service_dids_command(
+    endpoint: &str,
+    service_id: &str,
+    issuer_did: &str,
+    operator_key_id: &str,
+    host_home: &str,
+) -> Result<(), String> {
+    let (config, vault, operator, operator_key) = operator_context(operator_key_id).await?;
+    let service = open_service_identity(&config, vault.clone(), service_id).await?;
+    let (_host_runtime, host_context) = open_fixture_host(host_home).await?;
+    let client = reqwest::Client::new();
+    register_service_dids_impl(
+        &client,
+        endpoint,
+        service_id,
+        issuer_did,
+        &service,
+        &operator,
+        &operator_key,
+        &vault,
+        &host_context,
+    )
+    .await
+}
+
+async fn bootstrap_service(
+    endpoint: &str,
+    service_id: &str,
+    issuer_did: &str,
+    operator_key_id: &str,
+    host_home: &str,
+) -> Result<(), String> {
+    let (config, vault, operator, operator_key) = operator_context(operator_key_id).await?;
+    let service = open_service_identity(&config, vault.clone(), service_id).await?;
+    let (_host_runtime, host_context) = open_fixture_host(host_home).await?;
+    let client = reqwest::Client::new();
+    register_service_record(
+        &client,
+        endpoint,
+        service_id,
+        &operator,
+        &operator_key,
+        &vault,
+    )
+    .await?;
+    register_service_dids_impl(
+        &client,
+        endpoint,
+        service_id,
+        issuer_did,
+        &service,
+        &operator,
+        &operator_key,
+        &vault,
+        &host_context,
+    )
+    .await
+}
+
+struct ExpectedGatewayAuthority {
+    issuer_did: String,
+}
+
+#[async_trait]
+impl HostBindingAuthorityVerifier for ExpectedGatewayAuthority {
+    async fn verify(
+        &self,
+        binding: &PrincipalHostBinding,
+        claims_input: &[u8],
+    ) -> Result<(), HostBindingError> {
+        if binding.claims.issuer != self.issuer_did {
+            return Err(HostBindingError::AuthorityRejected(
+                "issuer is not the configured chain-owner Service HostBinding authority".into(),
+            ));
+        }
+        binding.verify_did_key_authority_signature(claims_input)
+    }
+}
+
+async fn enroll_gateway_host(
+    service_id: &str,
+    host_home: &str,
+    authority_did: &str,
+) -> Result<(), String> {
+    let sdk = sdk()?;
+    sdk.preflight().await.map_err(|error| error.to_string())?;
+    let (_host_runtime, host) = open_fixture_host(host_home).await?;
+    let hkb = host.current_host_key_binding();
+    let claims = sdk
+        .offer_service_host_binding(
+            service_id,
+            &hkb.host_id,
+            &hkb.binding_hash(),
+            hkb.generation,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if claims.issuer != authority_did {
+        return Err("Service HostBinding offer issuer does not match the authority".into());
+    }
+    if claims.subject_kind != "service"
+        || claims.subject_id != service_id
+        || claims.host_id != hkb.host_id
+        || claims.initial_host_key_binding_hash != hkb.binding_hash()
+        || claims.initial_hkb_generation != hkb.generation
+        || claims.binding_state != HostBindingState::Active
+    {
+        return Err("Service HostBinding offer does not match this Service/Host".into());
+    }
+    claims.validate().map_err(|error| error.to_string())?;
+    let acceptance =
+        accept_principal_host_binding(&host, &claims).map_err(|error| error.to_string())?;
+    if acceptance.host_key_binding_hash != claims.initial_host_key_binding_hash
+        || acceptance.generation != claims.initial_hkb_generation
+    {
+        return Err("Host acceptance does not match the offered HostKeyBinding".into());
+    }
+    let binding = sdk
+        .issue_service_host_binding(&claims, &acceptance)
+        .await
+        .map_err(|error| error.to_string())?;
+    if binding.claims != claims || binding.host_acceptance != acceptance {
+        return Err("chain-owner returned a Service HostBinding that does not match".into());
+    }
+    if !binding.host_acceptance_matches_initial_hkb() {
+        return Err(
+            "Service HostBinding acceptance does not match the initial HostKeyBinding".into(),
+        );
+    }
+    let verifier = ExpectedGatewayAuthority {
+        issuer_did: authority_did.to_string(),
+    };
+    binding
+        .verify_claims(&verifier)
+        .await
+        .map_err(|error| error.to_string())?;
+    let anchor = host
+        .sign_initial_host_identity_anchor(vec![binding.clone()])
+        .map_err(|error| error.to_string())?;
+    let registration = sdk
+        .register_host_identity_anchor(&anchor)
+        .await
+        .map_err(|error| error.to_string())?;
+    let binding_hash = binding.binding_hash().map_err(|error| error.to_string())?;
+    println!("binding_hash={binding_hash}");
+    println!("host_identity_anchor={}", registration.anchor_id);
     Ok(())
 }
 
