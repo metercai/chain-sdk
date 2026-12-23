@@ -85,6 +85,38 @@ async fn legacy_create_still_omits_optional_fields() {
 }
 
 #[tokio::test]
+async fn host_subject_anchor_can_be_listed() {
+    let mut state = fixture_state();
+    state
+        .registered_anchor_types
+        .insert(AnchorType::HostIdentityAnchor);
+    let sdk = build_mock_chain_sdk_with_state(&issuer_config(), state).unwrap();
+    let anchor_id = sdk
+        .create_anchor_with_options(
+            AnchorType::HostIdentityAnchor,
+            "blake2b:host",
+            0,
+            AnchorCreateOptions {
+                subject: Some(AnchorSubject::Host("host_abc".into())),
+                public_payload: Some(json!({"profile": "host.identity-anchor/v1"})),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let listed = sdk
+        .list_anchors_by_subject("HOST_ABC", Some(AnchorType::HostIdentityAnchor))
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].anchor_id, anchor_id);
+    assert_eq!(
+        listed[0].subject,
+        Some(AnchorSubject::Host("host_abc".into()))
+    );
+}
+
+#[tokio::test]
 async fn subject_listing_is_filtered_to_active_subject_matches() {
     let sdk = build_mock_chain_sdk_with_state(&issuer_config(), fixture_state()).unwrap();
     let alice = sdk

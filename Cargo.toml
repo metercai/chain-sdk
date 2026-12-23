@@ -16,6 +16,14 @@ resolver = "3"
 members = ["."]
 default-members = ["."]
 
+[features]
+default = []
+# Forward the did-sdk public fixture chain-owner root for development/test builds.
+development-chain-owner-roots = ["did-sdk/development-chain-owner-roots"]
+# Forward did-sdk's test-injected Host fingerprint providers and seed store.
+# Never enable this in production builds.
+test-host-provider = ["did-sdk/test-host-provider"]
+
 [workspace.package]
 version = "0.5.1"
 edition = "2024"
@@ -26,8 +34,9 @@ repository = "https://github.com/metercai/chain-sdk"
 [workspace.dependencies]
 # did-sdk is the base SDK; its internal keyvault-core module is consumed through
 # did_sdk::keyvault_core, never as a separate dependency.
-# 0.5.0 final (shared anchor verification/trust store).
-did-sdk = { git = "https://github.com/metercai/did-sdk", tag = "v0.6.0" }
+# Temporary development/CI pin for the unreleased host-centric API; release builds pin the
+# release tag instead.
+did-sdk = { git = "https://github.com/metercai/did-sdk", branch = "main" }
 
 async-trait = "0.1.91"
 async-lock = "3"

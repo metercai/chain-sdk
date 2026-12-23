@@ -36,7 +36,7 @@ There is one did-sdk base for both user-side and service-side use. chain-sdk is 
 | Concern | Owner |
 |---|---|
 | DID methods (`did:key`/`did:peer`), VC wallet/storage, VC/VP/disclosure verification mechanics, SD hashing, VC/VP signing inputs and proofs | did-sdk |
-| Anchor evidence types (`AnchorRecord`, `AnchorSubject`, `AnchorType`, `AnchorProof`, `AttestedAnchor`), G8 attestation verification, anchor lifecycle/VC-binding checks and `TrustAnchorStore` | did-sdk; chain-sdk re-exports the types and delegates verification |
+| Anchor evidence types (`AnchorRecord`, `AnchorSubject`, `AnchorType`, `AnchorProfileClass`, `AnchorProof`, `AttestedAnchor`), G8 attestation verification, anchor lifecycle/VC-binding checks and `TrustAnchorStore` | did-sdk; chain-sdk re-exports the types and delegates verification |
 | Anchor and participant reads/writes, self-management, chain DID-record resolution, assertion signing, event subscription | chain-sdk |
 | VC selective-disclosure issuance/verification coordination with chain anchors, issuer authorization and credential status | chain-sdk (delegating the VC/SD mechanics to did-sdk) |
 | Service DIDs (`ServiceDID`/`IssuerDID`) and binding records; local DID lifecycle and state | did-sdk `SelfIdentityManager`, exposed through chain-sdk `LocalServiceIdentity`/`ServiceIdentityManager` |
@@ -123,6 +123,12 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
         anchor_id: &str,
         nonce: &str,
     ) -> Result<AttestedAnchor, ChainSdkError>;
+    // default implementation; see §7.4
+    async fn get_host_identity_status(
+        &self,
+        host_id: &str,
+        nonce: &str,
+    ) -> Result<AttestedHostIdentityStatus, ChainSdkError>;
     async fn list_anchors(
         &self,
         anchor_type: Option<AnchorType>,
@@ -164,6 +170,23 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
         valid_until: u64,
         options: AnchorCreateOptions,
     ) -> Result<String, ChainSdkError>;
+    // default implementation; see §7.4
+    async fn register_host_identity_anchor(
+        &self,
+        anchor: &HostIdentityAnchor,
+    ) -> Result<HostIdentityAnchorRegistration, ChainSdkError>;
+    async fn offer_service_host_binding(
+        &self,
+        service_id: &str,
+        host_id: &str,
+        initial_host_key_binding_hash: &str,
+        initial_hkb_generation: u64,
+    ) -> Result<HostBindingClaims, ChainSdkError>;
+    async fn issue_service_host_binding(
+        &self,
+        claims: &HostBindingClaims,
+        host_acceptance: &HostExecutionProof,
+    ) -> Result<PrincipalHostBinding, ChainSdkError>;
     async fn revoke_anchor(&self, anchor_id: &str) -> Result<(), ChainSdkError>;
     async fn renew_anchor(&self, anchor_id: &str, new_valid_until: u64) -> Result<(), ChainSdkError>;
 
@@ -233,7 +256,15 @@ pub trait SelectiveDisclosure: Send + Sync {
 | `AnchorRecord` | `anchor_id`, `anchor_type: AnchorType`, `submitter_id: u32`, `issuer_did: String`, `delegated_by_did: Option<String>`, `payload_hash: String`, `revoked: bool`, `created_at: u64`, `valid_until: u64`, `subject: Option<AnchorSubject>`, `public_payload: Option<serde_json::Value>`, `service_id: Option<String>` |
 | `AnchorSummary` | public subject-scoped projection: `anchor_id`, `anchor_type`, `issuer_did`, `payload_hash`, `revoked`, `created_at`, `valid_until`, `subject`, `public_payload` (no submitter/delegation/service fields) |
 | `AnchorCreateOptions` | `subject: Option<AnchorSubject>`, `public_payload: Option<serde_json::Value>`, `service_id: Option<String>`, `idempotency_key: Option<String>` |
-| `AnchorSubject` | `Email(String)` or `Domain(String)`; JSON `{"kind":"Email","value":"..."}` or `{"kind":"Domain","value":"..."}` |
+| `AnchorSubject` | `Email(String)`, `Domain(String)`, or `Host(String)`; JSON `{"kind":"Email|Domain|Host","value":"..."}`; Host carries a HostID |
+| `HostIdentityAnchor` | did-sdk Host-signed Host currentness/capability evidence; re-exported for `register_host_identity_anchor` |
+| `HostIdentityAnchorRegistration` | chain-sdk result: `anchor_id` plus chain-owner G8 `AttestedAnchor` over the stored record |
+| `HostBindingClaims` | did-sdk Service/HostedPrincipal HostBinding claim set; re-exported for Service HostBinding authority requests |
+| `HostExecutionProof` | did-sdk Host execution proof; the target Host signs `host_acceptance` locally |
+| `PrincipalHostBinding` | did-sdk authority-signed HostBinding credential returned by chain-owner |
+| `HostContext` | did-sdk process-level Host signing context; re-exported for host adapters. chain-sdk never creates a Host or HostContext itself. |
+| `HostRuntime` | did-sdk Host main/child runtime used by product adapters to establish a HostContext; re-exported for those adapters. |
+| `AttestedHostIdentityStatus` | chain-owner G8 currentness evidence returned by `get_host_identity_status`; re-exported but not trusted by the proxy |
 | `AnchorProof` | `version: u8`, `nonce: String`, `attested_at: u64`, `signer: String`, `signature: String` |
 | `AttestedAnchor` | `anchor_json: String`, `proof: AnchorProof` |
 | `AttestedParticipant` | `participant_json: String`, `proof: AnchorProof` (participant domain) |
@@ -249,15 +280,32 @@ pub trait SelectiveDisclosure: Send + Sync {
 | `HealthStatus` | `healthy: bool`, `mode: String`, `detail: Option<String>`, `block_number: Option<u64>` |
 | `Ed25519Signature` / `Sr25519Signature` | newtype over `Vec<u8>` |
 | `Ed25519PublicKey` | newtype over `[u8; 32]` |
-| `AnchorType` | `EmailBinding`, `DomainControl`, `DidDocument`, `Warrant`, `Delegation`, `OrgMembership`, `IssuedVc`, `GatewayAccess`, `KeyEncryption`, `Custom(String)`; JSON `{"kind":"EmailBinding"}` or `{"kind":"Custom","name":"..."}` |
+| `AnchorType` | `EmailBinding`, `DomainControl`, `KeyEncryption`, `HostIdentityAnchor`, `DidDocument`, `Warrant`, `Delegation`, `OrgMembership`, `IssuedVc`, `GatewayAccess`, `Custom(String)`; JSON `{"kind":"EmailBinding"}` or `{"kind":"Custom","name":"..."}` |
 | `BusinessType` | `ChainOwner`, `LegalAnchor`, `CarrierWitness`, `AppMembership`, `EmailBinding`, `DomainControl`, `EmailGateway`, `RelyingParty`, `Warrant`, `Delegation`; descriptive metadata only, never authorization input |
 | `AssertionPurpose` | `ParticipantRegistration`, `VcIssuance`, `DelegationAck` |
 
 All records serialize with snake_case field names. Enum names are payload literals and carry no additional semantics in this contract.
 
-`AnchorRecord`, `AnchorSubject`, `AnchorType`, `AnchorProof` and `AttestedAnchor` are re-exported
-from did-sdk and have one data-model owner. `AnchorSummary` and `AnchorCreateOptions` remain
-chain-sdk service-side types.
+`AnchorType::profile_class()` follows the owner-approved profile catalog: core types are
+`EmailBinding`, `KeyEncryption`, `DomainControl`, and `HostIdentityAnchor`; `IssuedVc` is an
+explicit extension; `DidDocument`, `Warrant`, `Delegation`, `OrgMembership`, `GatewayAccess`, and
+`Custom` are removed and remain decodable only for historical records. chain-owner rejects new
+registration, creation, and renewal of removed types with 422 `ANCHOR_TYPE_UNSUPPORTED`; chain-sdk
+maps that code to `ChainSdkError::InvalidArgument`.
+
+`AnchorRecord`, `AnchorSubject`, `AnchorType`, `AnchorProof`, `AttestedAnchor`,
+`AnchorProfileClass`, `HostIdentityAnchor`, `HostIdentityAnchorRegistration`, `HostBindingClaims`,
+`HostExecutionProof`, `PrincipalHostBinding`, `AttestedHostIdentityStatus`, `HostContext` and
+`HostRuntime` are re-exported from did-sdk and have one owner. `AnchorSummary` and
+`AnchorCreateOptions` remain chain-sdk service-side types.
+
+The opt-in `development-chain-owner-roots` Cargo feature forwards
+`did-sdk/development-chain-owner-roots`, compiling the public chain-owner fixture root for
+development/test builds only. Production builds must not enable it.
+
+The opt-in `test-host-provider` Cargo feature forwards `did-sdk/test-host-provider`, allowing
+test/development adapters to initialize a HostRuntime with injected fingerprint providers and
+HostSeed storage. Production builds must not enable it.
 
 ### 3.4 Errors
 
@@ -266,6 +314,7 @@ chain-sdk service-side types.
 | Group | Variants |
 |---|---|
 | Anchor | `AnchorNotFound`, `AnchorTypeNotRegistered`, `AnchorPermanent`, `AnchorRevoked`, `AnchorExpired`, `AnchorPayloadMismatch` |
+| Host identity | `HostIdentityNotFound`, `HostIdentityInvalid`, `HostIdentityConflict`, `HostIdentityAuthorityRejected` |
 | Participant | `ParticipantNotFound`, `ParticipantDidNotFound`, `ParticipantInactive` |
 | Access | `Unauthorized`, `KeyNamespaceViolation`, `SignerUnavailable` |
 | Transport / configuration | `ChainUnavailable`, `NetworkError`, `ConfigError`, `Unsupported` |
@@ -333,7 +382,7 @@ Every write and assertion-signing path checks the gate before backend logic or a
 
 | Method | Gate |
 |---|---|
-| `create_anchor`, `create_anchor_with_options`, `revoke_anchor`, `renew_anchor` | `ensure_issuer()` |
+| `create_anchor`, `create_anchor_with_options`, `register_host_identity_anchor`, `offer_service_host_binding`, `issue_service_host_binding`, `revoke_anchor`, `renew_anchor` | `ensure_issuer()` |
 | `update_controller_did` | `ensure_self(participant_id)` (Issuer, then own participant id) |
 | `sign_participant_assertion` | `ensure_signer()` (Issuer, and `issuer_signing` enabled) |
 
@@ -368,8 +417,8 @@ Rules:
 
 - **State.** `MockState` contains anchors, participants, `did_participant` and `account_participant` indexes, registered anchor types, DID records, internal `current_time`, and the anchor sequence. `MockStateHandle` shares an `Arc<RwLock<MockState>>` (`snapshot`, `update`, and the builder constructors); mutations made through the handle do not emit events. If `mock.state_path` is set, existing JSON is loaded and each state-changing SDK write persists atomically (temp file, `sync_all`, rename); external handle mutations require an explicit `persist()`.
 - **Fault injection.** `add_failure` accepts `FailureRule::{Latency { op, millis }, Unavailable, Specific { op, error }}`; `set_chain_unavailable(bool)` disables the backend. Injected `Unavailable`/`Specific` failures use the backend error path and are visible to callers.
-- **Reads.** `get_anchor`, `get_anchor_fresh`, and `get_anchor_for_verification` read the in-process record; `get_anchor_attested` returns `Unsupported`. Participant, list, DID-record and subject-scoped anchor reads follow the trait semantics; `list_anchors` sorts by anchor id. `list_anchors_by_subject` requires a non-empty subject.
-- **Writes.** `create_anchor_with_options` requires a registered anchor type and a non-empty payload hash, records the caller's `subject`, `public_payload`, and `service_id`, and ignores `idempotency_key`. It creates `anchor:<sequence>` with the current internal time, the current participant DID as `issuer_did`, the instance's participant id as `submitter_id`, and `delegated_by_did = None`. There is no retry in Mock. `revoke_anchor` rejects an already revoked anchor with `AnchorRevoked`; `renew_anchor` rejects permanent anchors with `AnchorPermanent` and rejects a zero new expiry with `InvalidArgument`. Revoke/renew may address anchors submitted by the instance, or by another submitter when the instance's `chain_role` is `ChainRole::ChainOwner`. Self-updates require that participant to be active and reject a controller DID already bound to another participant.
+- **Reads.** `get_anchor`, `get_anchor_fresh`, and `get_anchor_for_verification` read the in-process record; `get_anchor_attested` and `get_host_identity_status` return `Unsupported`. Participant, list, DID-record and subject-scoped anchor reads follow the trait semantics; `list_anchors` sorts by anchor id. `list_anchors_by_subject` requires a non-empty subject.
+- **Writes.** `create_anchor_with_options` requires a registered anchor type and a non-empty payload hash, records the caller's `subject`, `public_payload`, and `service_id`, and ignores `idempotency_key`. It creates `anchor:<sequence>` with the current internal time, the current participant DID as `issuer_did`, the instance's participant id as `submitter_id`, and `delegated_by_did = None`. There is no retry in Mock. `register_host_identity_anchor` returns `Unsupported`. `revoke_anchor` rejects an already revoked anchor with `AnchorRevoked`; `renew_anchor` rejects permanent anchors with `AnchorPermanent` and rejects a zero new expiry with `InvalidArgument`. Revoke/renew may address anchors submitted by the instance, or by another submitter when the instance's `chain_role` is `ChainRole::ChainOwner`. Self-updates require that participant to be active and reject a controller DID already bound to another participant.
 - **Events.** Successful SDK writes emit `AnchorCreated`, `AnchorRevoked`, `AnchorRenewed`, and `ParticipantUpdated`; `block_number` is the Mock internal time.
 - **Test helpers.** `MockChainSdk` exposes `state_handle`, `snapshot`, `persist`, `advance_time`, `add_failure`, and `set_chain_unavailable`.
 
@@ -380,8 +429,17 @@ The Centralized backend speaks to the configured chain service. This contract de
 - **Endpoint and transport.** `centralized_endpoint` is required. The endpoint must use `https`, except that loopback `http` is allowed (`localhost` or a loopback IP). The HTTP client has a 10-second timeout; the event stream uses a WebSocket derived from the configured endpoint.
 - **Reads.** `get_anchor` caches successful anchor reads for `cache_ttl_secs` (0 disables; at most 1024 entries, stale/oldest entries evicted). `revoke_anchor` and `renew_anchor` invalidate the affected cache entry. `get_anchor_fresh` bypasses the cache. Optional lookups return `Ok(None)` for a missing participant-by-DID or chain DID record; missing required anchors/participants return `AnchorNotFound`/`ParticipantNotFound`.
 - **Authenticated verification reads.** `get_anchor_for_verification` generates a fresh 32-byte nonce (base64url, no padding) and uses the attested read; it never uses the cache. `get_anchor_attested` requires `attestation_trust_root`, validates that the nonce is 1–256 characters, reads the attested anchor, and verifies the proof before returning. A present but unverifiable response fails with `AttestationInvalid`; a 404 fails with `AnchorNotFound`. Both paths fail closed with `ConfigError` when the trust root is not configured, regardless of capability flags. `preflight` reports the missing trust root for `Centralized` with `vc_wallet` enabled.
+- **Host identity proxy.** `get_host_identity_status` validates the caller nonce (1–256 characters), calls `GET /hosts/{host_id}/identity-status?nonce=...`, and returns the raw `AttestedHostIdentityStatus`; it does not assert a trust root or accept/reject the G8 proof. Clients must verify it locally with did-sdk's preloaded chain-owner roots and generation pin. `register_host_identity_anchor` is Issuer-only, posts the exact Host-signed `HostIdentityAnchor` JSON to `POST /host-identity-anchors` with op `register_host_identity_anchor`, and returns `HostIdentityAnchorRegistration` containing the anchor id and the chain-owner G8 `AttestedAnchor` issued for the write request. chain-sdk does not validate HostBindings, Host proofs or current pointers; chain-owner and client verification remain authoritative. Mock inherits the default `Unsupported` implementations.
+- **Service HostBinding authority proxy.** `offer_service_host_binding` calls
+  `POST /service-host-bindings/offer` with op `offer_service_host_binding` and returns the
+  unsigned `HostBindingClaims`; `issue_service_host_binding` calls
+  `POST /service-host-bindings` with op `issue_service_host_binding` and returns the authority-signed
+  `PrincipalHostBinding`. Both are Issuer-only transport calls to chain-owner's Service HostBinding
+  authority surface. The caller must be root or an approved platform authority for the service.
+  chain-sdk signs only the request-authentication envelope; it never signs the authority proof or
+  the target Host's acceptance proof. Mock inherits the default `Unsupported` implementations.
 - **Write authentication v2.** Issuer writes are signed with the configured `chain-account/` key. The signed preimage is `ChainOwnerRequest-v2\n{method}\n{path_and_query}\n{op}\n{timestamp}\n{nonce}\n{canonical_json(body)}` (the final line has no trailing newline). `method` is uppercase HTTP method, `path_and_query` is the exact request path plus query, `timestamp` is Unix seconds (client generated current time), and `nonce` is a 32-lowercase-hex-character 128-bit value generated with `getrandom`. Headers are `x-chain-version: 2`, `x-chain-timestamp`, `x-chain-nonce`, `x-chain-signer: <KeyId>`, `x-chain-signature: <lowercase hex sr25519 signature>`, and `x-chain-op: <op>`. `canonical_json` sorts object keys recursively, preserves array order, uses compact separators and UTF-8, and rejects floating-point numbers (`InvalidArgument`). v1 (`op || "\n" || canonical_json(body)`) is no longer emitted or accepted after this breaking change.
-- **Error mapping.** The service's structured error body is `{ code, message, request_id?, details }`, read with a 16 KiB limit. `request_id` is optional and not required from the service. Known not-found, anchor-lifecycle, participant, authorization, conflict/validation, and internal/unavailable conditions map to the corresponding `ChainSdkError`; an absent, oversized, malformed, or unknown body falls back to status mapping: 401/403 → `Unauthorized`, 409 → `InvalidArgument`, 5xx → `ChainUnavailable`, otherwise `NetworkError`. Read response bodies are limited to 16 MiB. Revoke/renew conflicts that identify an already revoked/permanent anchor map to `AnchorRevoked`/`AnchorPermanent`.
+- **Error mapping.** The service's structured error body is `{ code, message, request_id?, details }`, read with a 16 KiB limit. `request_id` is optional and not required from the service. Known not-found, anchor-lifecycle, participant, authorization, conflict/validation, and internal/unavailable conditions map to the corresponding `ChainSdkError`; an absent, oversized, malformed, or unknown body falls back to status mapping: 401/403 → `Unauthorized`, 409 → `InvalidArgument`, 5xx → `ChainUnavailable`, otherwise `NetworkError`. Read response bodies are limited to 16 MiB. Revoke/renew conflicts that identify an already revoked/permanent anchor map to `AnchorRevoked`/`AnchorPermanent`. Host identity codes map to typed variants: `HOST_IDENTITY_NOT_FOUND` → `HostIdentityNotFound`, `INVALID_HOST_IDENTITY_ANCHOR`/`HOST_IDENTITY_KEY_NOT_ACTIVE` → `HostIdentityInvalid`, `HOST_IDENTITY_CONFLICT`/`HOST_IDENTITY_POINTER_CHANGED`/`HOST_IDENTITY_AUTHORITY_CHANGED` → `HostIdentityConflict`, and `HOST_IDENTITY_AUTHORITY_NOT_ACTIVE` → `HostIdentityAuthorityRejected`. HostBinding codes map as follows: `INVALID_HOST_BINDING`/`HOST_BINDING_OFFER_STALE` → `HostIdentityInvalid`, `HOST_BINDING_REVOKED`/`HOST_BINDING_HASH_CONFLICT` → `HostIdentityConflict`, `HOST_BINDING_NOT_FOUND` → `HostIdentityNotFound`, and `HOST_BINDING_AUTHORITY_DISABLED`/`HOST_AUTHORITY_UNAVAILABLE` → `ChainUnavailable` (the former `SERVICE_HOST_BINDING_AUTHORITY_DISABLED` is also accepted).
 - **Idempotency and retry.** `create_anchor_with_options` (and therefore `create_anchor`) performs at most **3 total attempts** on `NetworkError` or `ChainUnavailable`, and only when an anchor idempotency key is present. No other write is retried, and 4xx/validation/authorization failures are not retried. `AnchorCreateOptions.idempotency_key` is an opaque string at this layer: it is included as a signed field in the create body, is not generated or validated by chain-sdk for direct creates, and is required for retry to be enabled. Retrying is safe only if **the configured chain service implements idempotent create** for the supplied key; against a service that ignores the key, an ambiguous retry can create a duplicate anchor. Mock ignores the key and never retries.
 - **Events.** A WebSocket connection is opened lazily on the first `subscribe_event`; each text frame is parsed as one `EventData` JSON value, malformed frames are ignored, and the reader reconnects after one second. `Unsubscribe` removes only the callback; the connection remains for the process lifetime. The connection subscribes to all events exposed by the service's event stream.
 - **Service identity registry.** `CentralizedChainSdk` implements `ServiceIdentityRegistry` over the configured chain service (§6.1). `service_identity` is discovery-only; `service_identity_for_verification` and `verify_delegation` use the attested service read (§6.3).

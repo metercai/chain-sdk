@@ -13,11 +13,18 @@ use chain_sdk::config::{
     SdkRole, build_centralized_chain_sdk,
 };
 use chain_sdk::request_auth::request_signing_input;
-use chain_sdk::{AnchorCreateOptions, AnchorType, ChainSdk, ChainSdkError};
+use chain_sdk::{
+    AnchorCreateOptions, AnchorType, AttestedHostIdentityStatus, ChainSdk, ChainSdkError,
+    HostBindingClaims, HostExecutionProof, HostIdentityAnchor, PrincipalHostBinding,
+};
+use did_sdk::host::{
+    HOST_EXECUTION_PROOF_PROFILE, HOST_PRINCIPAL_BINDING_PROFILE, HostBindingAuthorityProof,
+    HostBindingState, HostRef,
+};
 use did_sdk::keyvault_core::{FileKeystore, KeyAlgorithm, KeyNamespace, KeyVault, PublicKey};
 use secrecy::SecretString;
 use serde_json::Value;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn temp_vc_path() -> std::path::PathBuf {
@@ -228,6 +235,117 @@ async fn create_anchor_signs_canonical_request() {
     );
 }
 
+fn sample_host_binding_claims() -> HostBindingClaims {
+    let host_ref = HostRef {
+        host_id: format!("host_{}", "0".repeat(64)),
+        host_did: "did:key:test-host".into(),
+        host_key_binding_hash: format!("blake2b:{}", "1".repeat(64)),
+        generation: 1,
+    };
+    HostBindingClaims {
+        issuer: "did:key:test-authority".into(),
+        subject_kind: "service".into(),
+        subject_id: "service:base".into(),
+        host_id: host_ref.host_id.clone(),
+        role: None,
+        scope: None,
+        workspace: None,
+        valid_from: 1_700_000_000,
+        valid_until: None,
+        binding_state: HostBindingState::Active,
+        initial_host_key_binding_hash: format!("blake2b:{}", "2".repeat(64)),
+        initial_hkb_generation: 1,
+        issuer_host: host_ref,
+    }
+}
+
+fn sample_host_proof(host_ref: &HostRef) -> HostExecutionProof {
+    HostExecutionProof {
+        profile: HOST_EXECUTION_PROOF_PROFILE.into(),
+        purpose: "host.principal-binding.accept".into(),
+        payload_hash: format!("blake2b:{}", "3".repeat(64)),
+        host_id: host_ref.host_id.clone(),
+        host_did: host_ref.host_did.clone(),
+        host_key_binding_hash: host_ref.host_key_binding_hash.clone(),
+        generation: host_ref.generation,
+        issued_at: 1_700_000_000,
+        nonce: "4".repeat(64),
+        signature: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn service_host_binding_authority_requests_are_signed() {
+    let server = MockServer::start().await;
+    let claims = sample_host_binding_claims();
+    let host_acceptance = sample_host_proof(&claims.issuer_host);
+    let binding = PrincipalHostBinding {
+        profile: HOST_PRINCIPAL_BINDING_PROFILE.into(),
+        claims: claims.clone(),
+        authority_proof: HostBindingAuthorityProof::did_key_ed25519(&claims.issuer, "00"),
+        issuer_host_proof: sample_host_proof(&claims.issuer_host),
+        host_acceptance: host_acceptance.clone(),
+    };
+    Mock::given(method("POST"))
+        .and(path("/service-host-bindings/offer"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "claims": claims.clone() })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/service-host-bindings"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::to_value(&binding).unwrap()),
+        )
+        .mount(&server)
+        .await;
+
+    let fixture = issuer_fixture(&server, 60).await;
+    let sdk = build_centralized_chain_sdk(&fixture.config).unwrap();
+    let offered = sdk
+        .offer_service_host_binding(
+            "service:base",
+            &claims.host_id,
+            &claims.initial_host_key_binding_hash,
+            claims.initial_hkb_generation,
+        )
+        .await
+        .unwrap();
+    assert_eq!(offered, claims);
+    let issued = sdk
+        .issue_service_host_binding(&claims, &host_acceptance)
+        .await
+        .unwrap();
+    assert_eq!(issued, binding);
+
+    let requests = server.received_requests().await.unwrap();
+    let offer = requests
+        .iter()
+        .find(|request| request.url.path() == "/service-host-bindings/offer")
+        .unwrap();
+    assert_eq!(
+        offer.headers.get("x-chain-op").unwrap().to_str().unwrap(),
+        "offer_service_host_binding"
+    );
+    let offer_body: Value = serde_json::from_slice(&offer.body).unwrap();
+    assert_eq!(offer_body["service_id"], "service:base");
+    assert_eq!(offer_body["host_id"], claims.host_id);
+    assert_eq!(offer_body["initial_hkb_generation"], 1);
+    let issue = requests
+        .iter()
+        .find(|request| request.url.path() == "/service-host-bindings")
+        .unwrap();
+    assert_eq!(
+        issue.headers.get("x-chain-op").unwrap().to_str().unwrap(),
+        "issue_service_host_binding"
+    );
+    let issue_body: Value = serde_json::from_slice(&issue.body).unwrap();
+    assert_eq!(issue_body["claims"]["subject_id"], "service:base");
+    assert!(issue_body.get("host_acceptance").is_some());
+}
+
 #[tokio::test]
 async fn create_anchor_retries_ambiguous_failure_with_same_idempotency_key() {
     let server = MockServer::start().await;
@@ -379,4 +497,137 @@ async fn verifier_write_is_rejected_before_http() {
             .unwrap_or_default()
             .is_empty()
     );
+}
+
+fn dummy_host_identity_anchor() -> HostIdentityAnchor {
+    let host_id = format!("host_{}", "0".repeat(64));
+    let nonce = "0".repeat(64);
+    let payload_hash = format!("blake2b:{}", "0".repeat(64));
+    serde_json::from_value(serde_json::json!({
+        "claim": {
+            "profile": "host.identity-anchor/v1",
+            "host_key_binding": {
+                "profile": "host.key-binding/v1",
+                "host_id": host_id,
+                "host_did": "did:key:test",
+                "generation": 1,
+                "previous_binding_id": null,
+                "previous_host_did": null,
+                "issued_at": 100,
+                "valid_from": 100,
+                "valid_until": null,
+                "key_nonce": nonce,
+                "host_root_scheme": 1,
+                "host_fingerprint_provider": "test.provider",
+                "signature": [],
+                "rotation_signature": null
+            },
+            "previous_anchor_id": null,
+            "initial_authority_host_bindings": []
+        },
+        "host_proof": {
+            "profile": "host.execution-proof/v1",
+            "purpose": "host.identity-anchor",
+            "payload_hash": payload_hash,
+            "host_id": host_id,
+            "host_did": "did:key:test",
+            "host_key_binding_hash": payload_hash,
+            "generation": 1,
+            "issued_at": 100,
+            "nonce": nonce,
+            "signature": []
+        }
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn register_host_identity_anchor_posts_the_host_signed_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/host-identity-anchors"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "anchor_id": "anchor:host",
+            "attested_anchor": {
+                "anchor_json": "{}",
+                "proof": {
+                    "version": 1,
+                    "nonce": "write-nonce",
+                    "attested_at": 100,
+                    "signer": "did:key:test",
+                    "signature": "00"
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let fixture = issuer_fixture(&server, 60).await;
+    let sdk = build_centralized_chain_sdk(&fixture.config).unwrap();
+    let anchor = dummy_host_identity_anchor();
+    let registration = sdk.register_host_identity_anchor(&anchor).await.unwrap();
+    assert_eq!(registration.anchor_id, "anchor:host");
+    assert_eq!(registration.attested_anchor.proof.nonce, "write-nonce");
+    assert_eq!(registration.attested_anchor.proof.signer, "did:key:test");
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(
+        request.headers.get("x-chain-op").unwrap().to_str().unwrap(),
+        "register_host_identity_anchor"
+    );
+    assert_eq!(request.url.path(), "/host-identity-anchors");
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body, serde_json::to_value(&anchor).unwrap());
+}
+
+#[tokio::test]
+async fn get_host_identity_status_uses_nonce_get_and_does_not_assert_trust() {
+    let server = MockServer::start().await;
+    let host_id = format!("host_{}", "1".repeat(64));
+    let nonce = "fresh-host-nonce";
+    let status_json = serde_json::json!({
+        "profile": "host.identity-status/v1",
+        "host_id": host_id,
+        "host_did": "did:key:test",
+        "host_key_binding_hash": "blake2b:test",
+        "generation": 1,
+        "current_anchor_id": "anchor:host",
+        "status": "active",
+        "issued_at": 100,
+        "valid_until": null
+    })
+    .to_string();
+    let proof = serde_json::json!({
+        "version": 1,
+        "nonce": nonce,
+        "attested_at": 100,
+        "signer": "did:key:test",
+        "signature": "00"
+    });
+    let response_body = serde_json::json!({
+        "status_json": status_json,
+        "proof": proof
+    });
+    Mock::given(method("GET"))
+        .and(path(format!("/hosts/{host_id}/identity-status")))
+        .and(query_param("nonce", nonce))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&response_body))
+        .mount(&server)
+        .await;
+
+    let fixture = issuer_fixture(&server, 60).await;
+    let sdk = build_centralized_chain_sdk(&fixture.config).unwrap();
+    let attested: AttestedHostIdentityStatus =
+        sdk.get_host_identity_status(&host_id, nonce).await.unwrap();
+    assert_eq!(serde_json::to_value(&attested).unwrap(), response_body);
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].url.path(),
+        format!("/hosts/{host_id}/identity-status")
+    );
+    assert_eq!(requests[0].url.query(), Some("nonce=fresh-host-nonce"));
 }

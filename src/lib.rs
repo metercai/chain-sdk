@@ -71,6 +71,10 @@ pub use config::{
 pub use did::{resolve_did_key, verify_did_key_signature, verify_ed25519};
 pub use did_adapter::ChainDidWebResolver;
 pub use did_sdk;
+pub use did_sdk::host::{
+    AttestedHostIdentityStatus, HostBindingClaims, HostContext, HostExecutionProof,
+    HostIdentityAnchor, HostRuntime, PrincipalHostBinding,
+};
 pub use did_sdk::keyvault_core;
 pub use did_sdk::{
     AnchorIntent, CredentialStatus, RequestHandler, VerifiableCredential, VerifiablePresentation,
@@ -90,10 +94,11 @@ pub use service_identity::{
     ServiceIdentityRegistry, ServiceIdentityState, ServiceInstanceBinding, ServiceKind,
 };
 pub use types::{
-    AnchorCreateOptions, AnchorProof, AnchorRecord, AnchorSubject, AnchorSummary, AnchorType,
-    AssertionPurpose, AttestedAnchor, AttestedParticipant, AttestedService, BusinessType,
-    ChainRole, DidDocument, DidRecord, Ed25519PublicKey, Ed25519Signature, HealthStatus,
-    ParticipantRecord, Sr25519Signature, VerificationMethod,
+    AnchorCreateOptions, AnchorProfileClass, AnchorProof, AnchorRecord, AnchorSubject,
+    AnchorSummary, AnchorType, AssertionPurpose, AttestedAnchor, AttestedParticipant,
+    AttestedService, BusinessType, ChainRole, DidDocument, DidRecord, Ed25519PublicKey,
+    Ed25519Signature, HealthStatus, HostIdentityAnchorRegistration, ParticipantRecord,
+    Sr25519Signature, VerificationMethod,
 };
 
 /// 三个后端共享的构造状态。
@@ -280,6 +285,21 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
         nonce: &str,
     ) -> Result<AttestedAnchor, ChainSdkError>;
 
+    /// Request a fresh G8-signed Host currentness status for `host_id`.
+    ///
+    /// The returned wrapper is unverified chain-owner evidence. Client-side verification
+    /// must happen locally with the did-sdk preloaded chain-owner root bundle and the local
+    /// HostID generation pin; a chain-sdk proxy must not decide trust.
+    async fn get_host_identity_status(
+        &self,
+        _host_id: &str,
+        _nonce: &str,
+    ) -> Result<AttestedHostIdentityStatus, ChainSdkError> {
+        Err(ChainSdkError::Unsupported(
+            "get_host_identity_status".into(),
+        ))
+    }
+
     /// 列出锚定记录，可按锚定类型与提交者过滤。
     ///
     /// Deprecated: the chain-owner service exposes only subject-scoped listing
@@ -405,6 +425,48 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
         valid_until: u64,
         options: AnchorCreateOptions,
     ) -> Result<String, ChainSdkError>;
+
+    /// Submit a Host-signed `HostIdentityAnchor` through chain-owner's dedicated endpoint.
+    ///
+    /// Default implementations fail closed. Centralized forwards the exact Host-signed body;
+    /// the chain-owner service validates the initial authority HostBindings, HostKeyBinding
+    /// continuity and current pointer. A chain-sdk proxy cannot substitute these checks.
+    async fn register_host_identity_anchor(
+        &self,
+        _anchor: &HostIdentityAnchor,
+    ) -> Result<HostIdentityAnchorRegistration, ChainSdkError> {
+        Err(ChainSdkError::Unsupported(
+            "register_host_identity_anchor".into(),
+        ))
+    }
+
+    /// Ask chain-owner for proposed Service HostBinding claims.
+    ///
+    /// The caller must be an active `Issuer`/`ChainOwner` participant and root or an
+    /// approved platform authority for the service. The target Host signs the returned
+    /// claims separately; default implementations fail closed.
+    async fn offer_service_host_binding(
+        &self,
+        _service_id: &str,
+        _host_id: &str,
+        _initial_host_key_binding_hash: &str,
+        _initial_hkb_generation: u64,
+    ) -> Result<HostBindingClaims, ChainSdkError> {
+        Err(ChainSdkError::Unsupported(
+            "offer_service_host_binding".into(),
+        ))
+    }
+
+    /// Submit Host-accepted Service HostBinding claims for chain-owner authority signing.
+    async fn issue_service_host_binding(
+        &self,
+        _claims: &HostBindingClaims,
+        _host_acceptance: &HostExecutionProof,
+    ) -> Result<PrincipalHostBinding, ChainSdkError> {
+        Err(ChainSdkError::Unsupported(
+            "issue_service_host_binding".into(),
+        ))
+    }
 
     /// 撤销锚定。已撤销返回 [`ChainSdkError::AnchorRevoked`]。
     async fn revoke_anchor(&self, anchor_id: &str) -> Result<(), ChainSdkError>;

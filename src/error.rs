@@ -98,6 +98,18 @@ pub enum ChainSdkError {
     /// Service identity credential 无效。
     #[error("Service identity binding invalid: {0}")]
     ServiceIdentityBindingInvalid(String),
+    /// Host identity record not found.
+    #[error("Host identity not found: {0}")]
+    HostIdentityNotFound(String),
+    /// HostIdentityAnchor or currentness proof is invalid.
+    #[error("Host identity invalid: {0}")]
+    HostIdentityInvalid(String),
+    /// HostIdentityAnchor current pointer/generation or authority state conflicts.
+    #[error("Host identity conflict: {0}")]
+    HostIdentityConflict(String),
+    /// HostBinding authority was rejected.
+    #[error("Host identity authority rejected: {0}")]
+    HostIdentityAuthorityRejected(String),
     /// 当前后端/阶段不支持该操作。
     #[error("Operation not supported: {0}")]
     Unsupported(String),

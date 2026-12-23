@@ -20,9 +20,10 @@ use crate::events::SubscriptionTable;
 use crate::role_gate::RoleGate;
 use crate::{
     AnchorCreateOptions, AnchorRecord, AnchorSummary, AnchorType, AssertionPurpose, AttestedAnchor,
-    AttestedParticipant, AttestedService, ChainSdk, ChainSdkError, DidDocument, DidRecord,
-    Ed25519PublicKey, Ed25519Signature, EventData, HealthStatus, ParticipantRecord, SdkCore,
-    SdkRole, Unsubscribe,
+    AttestedHostIdentityStatus, AttestedParticipant, AttestedService, ChainSdk, ChainSdkError,
+    DidDocument, DidRecord, Ed25519PublicKey, Ed25519Signature, EventData, HealthStatus,
+    HostBindingClaims, HostExecutionProof, HostIdentityAnchor, HostIdentityAnchorRegistration,
+    ParticipantRecord, PrincipalHostBinding, SdkCore, SdkRole, Unsubscribe,
 };
 
 const MAX_ANCHOR_CACHE_ENTRIES: usize = 1024;
@@ -42,6 +43,11 @@ struct HealthPayload {
     block_number: Option<u64>,
     #[serde(default)]
     detail: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServiceHostBindingOfferResponse {
+    claims: HostBindingClaims,
 }
 
 /// 中心化模拟链后端（HTTP）。
@@ -157,6 +163,18 @@ impl CentralizedChainSdk {
         let response = self.send(url, op).await?;
         if !response.status().is_success() {
             return Err(status_error(response.status(), op));
+        }
+        read_json_limited(response, op).await
+    }
+
+    async fn fetch_required_mapped<T: DeserializeOwned>(
+        &self,
+        url: Url,
+        op: &str,
+    ) -> Result<T, ChainSdkError> {
+        let response = self.send(url, op).await?;
+        if !response.status().is_success() {
+            return Err(map_server_error(response, op, ErrorContext::default()).await);
         }
         read_json_limited(response, op).await
     }
@@ -354,8 +372,31 @@ fn map_server_code(error: &ServerError, context: ErrorContext<'_>) -> Option<Cha
         | "OPERATOR_ALREADY_BOUND"
         | "CONFLICT"
         | "INVALID_ARGUMENT"
+        | "ANCHOR_TYPE_UNSUPPORTED"
         | "IDEMPOTENCY_KEY_CONFLICT"
         | "INVALID_IDEMPOTENCY_KEY" => Some(ChainSdkError::InvalidArgument(message)),
+        "HOST_IDENTITY_NOT_FOUND" => Some(ChainSdkError::HostIdentityNotFound(message)),
+        "INVALID_HOST_IDENTITY_ANCHOR" | "HOST_IDENTITY_KEY_NOT_ACTIVE" => {
+            Some(ChainSdkError::HostIdentityInvalid(message))
+        }
+        "HOST_IDENTITY_CONFLICT"
+        | "HOST_IDENTITY_POINTER_CHANGED"
+        | "HOST_IDENTITY_AUTHORITY_CHANGED" => Some(ChainSdkError::HostIdentityConflict(message)),
+        "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE" => {
+            Some(ChainSdkError::HostIdentityAuthorityRejected(message))
+        }
+        "HOST_BINDING_NOT_FOUND" => Some(ChainSdkError::HostIdentityNotFound(message)),
+        "INVALID_HOST_BINDING" | "HOST_BINDING_OFFER_STALE" => {
+            Some(ChainSdkError::HostIdentityInvalid(message))
+        }
+        "HOST_BINDING_REVOKED" | "HOST_BINDING_HASH_CONFLICT" => {
+            Some(ChainSdkError::HostIdentityConflict(message))
+        }
+        "SERVICE_NOT_FOUND" => Some(ChainSdkError::ServiceIdentityNotFound(message)),
+        "SERVICE_NOT_ACTIVE" => Some(ChainSdkError::InvalidArgument(message)),
+        "HOST_BINDING_AUTHORITY_DISABLED"
+        | "SERVICE_HOST_BINDING_AUTHORITY_DISABLED"
+        | "HOST_AUTHORITY_UNAVAILABLE" => Some(ChainSdkError::ChainUnavailable(message)),
         "INTERNAL" | "UNAVAILABLE" => Some(ChainSdkError::ChainUnavailable(message)),
         _ => None,
     }
@@ -621,7 +662,8 @@ impl ChainSdk for CentralizedChainSdk {
             .filter(|entry| {
                 entry.subject.as_ref().is_some_and(|value| match value {
                     crate::types::AnchorSubject::Email(email)
-                    | crate::types::AnchorSubject::Domain(email) => {
+                    | crate::types::AnchorSubject::Domain(email)
+                    | crate::types::AnchorSubject::Host(email) => {
                         email.eq_ignore_ascii_case(subject)
                     }
                 })
@@ -771,6 +813,18 @@ impl ChainSdk for CentralizedChainSdk {
         Ok(attested)
     }
 
+    async fn get_host_identity_status(
+        &self,
+        host_id: &str,
+        nonce: &str,
+    ) -> Result<AttestedHostIdentityStatus, ChainSdkError> {
+        Self::validate_attestation_nonce(nonce)?;
+        let mut url = self.url(&["hosts", host_id, "identity-status"])?;
+        url.query_pairs_mut().append_pair("nonce", nonce);
+        self.fetch_required_mapped(url, "get_host_identity_status")
+            .await
+    }
+
     async fn create_anchor(
         &self,
         anchor_type: AnchorType,
@@ -835,6 +889,81 @@ impl ChainSdk for CentralizedChainSdk {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    async fn register_host_identity_anchor(
+        &self,
+        anchor: &HostIdentityAnchor,
+    ) -> Result<HostIdentityAnchorRegistration, ChainSdkError> {
+        self.ensure_issuer()?;
+        let response = self
+            .signed_post(
+                "register_host_identity_anchor",
+                &["host-identity-anchors"],
+                anchor,
+            )
+            .await?;
+        parse_json::<HostIdentityAnchorRegistration>(
+            response,
+            "register_host_identity_anchor",
+            ErrorContext::default(),
+        )
+        .await
+    }
+
+    async fn offer_service_host_binding(
+        &self,
+        service_id: &str,
+        host_id: &str,
+        initial_host_key_binding_hash: &str,
+        initial_hkb_generation: u64,
+    ) -> Result<HostBindingClaims, ChainSdkError> {
+        self.ensure_issuer()?;
+        let body = serde_json::json!({
+            "service_id": service_id,
+            "host_id": host_id,
+            "initial_host_key_binding_hash": initial_host_key_binding_hash,
+            "initial_hkb_generation": initial_hkb_generation,
+        });
+        let response = self
+            .signed_post(
+                "offer_service_host_binding",
+                &["service-host-bindings", "offer"],
+                &body,
+            )
+            .await?;
+        let parsed: ServiceHostBindingOfferResponse = parse_json(
+            response,
+            "offer_service_host_binding",
+            ErrorContext::default(),
+        )
+        .await?;
+        Ok(parsed.claims)
+    }
+
+    async fn issue_service_host_binding(
+        &self,
+        claims: &HostBindingClaims,
+        host_acceptance: &HostExecutionProof,
+    ) -> Result<PrincipalHostBinding, ChainSdkError> {
+        self.ensure_issuer()?;
+        let body = serde_json::json!({
+            "claims": claims,
+            "host_acceptance": host_acceptance,
+        });
+        let response = self
+            .signed_post(
+                "issue_service_host_binding",
+                &["service-host-bindings"],
+                &body,
+            )
+            .await?;
+        parse_json(
+            response,
+            "issue_service_host_binding",
+            ErrorContext::default(),
+        )
+        .await
     }
 
     async fn revoke_anchor(&self, anchor_id: &str) -> Result<(), ChainSdkError> {
@@ -1135,5 +1264,37 @@ impl crate::service_identity::ServiceIdentityRegistry for CentralizedChainSdk {
                 Some("binding state/role/authority/epoch mismatch".into())
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_binding_authority_disabled_maps_to_chain_unavailable() {
+        for code in [
+            "HOST_BINDING_AUTHORITY_DISABLED",
+            "SERVICE_HOST_BINDING_AUTHORITY_DISABLED",
+        ] {
+            let error = ServerError {
+                code: code.to_string(),
+                message: "HostBinding authority is disabled".into(),
+                details: None,
+            };
+            let mapped = map_server_code(&error, ErrorContext::default());
+            assert!(matches!(mapped, Some(ChainSdkError::ChainUnavailable(_))));
+        }
+    }
+
+    #[test]
+    fn unsupported_anchor_type_maps_to_invalid_argument() {
+        let error = ServerError {
+            code: "ANCHOR_TYPE_UNSUPPORTED".into(),
+            message: "anchor type Warrant is retired".into(),
+            details: None,
+        };
+        let mapped = map_server_code(&error, ErrorContext::default());
+        assert!(matches!(mapped, Some(ChainSdkError::InvalidArgument(_))));
     }
 }

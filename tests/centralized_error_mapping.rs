@@ -14,7 +14,7 @@ use chain_sdk::{
 };
 use did_sdk::keyvault_core::{KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore};
 use serde_json::json;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn temp_vc_path() -> std::path::PathBuf {
@@ -132,6 +132,27 @@ async fn internal_error_maps_to_chain_unavailable() {
 }
 
 #[tokio::test]
+async fn host_identity_not_found_maps_to_typed_error() {
+    let server = MockServer::start().await;
+    let host_id = format!("host_{}", "1".repeat(64));
+    Mock::given(method("GET"))
+        .and(path(format!("/hosts/{host_id}/identity-status")))
+        .and(query_param("nonce", "host-nonce"))
+        .respond_with(
+            ResponseTemplate::new(404).set_body_json(error_body("HOST_IDENTITY_NOT_FOUND")),
+        )
+        .mount(&server)
+        .await;
+
+    let error = sdk(&server)
+        .await
+        .get_host_identity_status(&host_id, "host-nonce")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::HostIdentityNotFound(_)));
+}
+
+#[tokio::test]
 async fn unauthorized_code_maps_to_unauthorized() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -146,6 +167,27 @@ async fn unauthorized_code_maps_to_unauthorized() {
         .await
         .unwrap_err();
     assert!(matches!(error, ChainSdkError::Unauthorized(_)));
+}
+
+#[tokio::test]
+async fn service_host_binding_errors_map_to_typed_variants() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/service-host-bindings/offer"))
+        .respond_with(ResponseTemplate::new(422).set_body_json(error_body("INVALID_HOST_BINDING")))
+        .mount(&server)
+        .await;
+    let error = sdk(&server)
+        .await
+        .offer_service_host_binding(
+            "service:base",
+            &format!("host_{}", "1".repeat(64)),
+            &format!("blake2b:{}", "2".repeat(64)),
+            1,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::HostIdentityInvalid(_)));
 }
 
 #[tokio::test]

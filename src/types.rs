@@ -6,7 +6,18 @@
 
 use serde::{Deserialize, Serialize};
 
-pub use did_sdk::anchor::{AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor};
+pub use did_sdk::anchor::{
+    AnchorProfileClass, AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor,
+};
+
+/// Result of a chain-owner HostIdentityAnchor registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostIdentityAnchorRegistration {
+    /// Newly created anchor id.
+    pub anchor_id: String,
+    /// Chain-owner G8 attestation over the stored HostIdentityAnchor record.
+    pub attested_anchor: AttestedAnchor,
+}
 
 /// Signed participant-record evidence from chain-owner.
 ///

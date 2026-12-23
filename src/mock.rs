@@ -440,9 +440,9 @@ impl ChainSdk for MockChainSdk {
             })
             .filter(|anchor| {
                 anchor.subject.as_ref().is_some_and(|value| match value {
-                    AnchorSubject::Email(email) | AnchorSubject::Domain(email) => {
-                        email.eq_ignore_ascii_case(subject)
-                    }
+                    AnchorSubject::Email(email)
+                    | AnchorSubject::Domain(email)
+                    | AnchorSubject::Host(email) => email.eq_ignore_ascii_case(subject),
                 })
             })
             .map(|anchor| AnchorSummary {

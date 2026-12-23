@@ -12,6 +12,27 @@ fn key_encryption_anchor_type_wire_shape() {
 }
 
 #[test]
+fn host_identity_anchor_type_and_subject_wire_shape() {
+    assert_eq!(
+        serde_json::to_value(AnchorType::HostIdentityAnchor).unwrap(),
+        json!({"kind": "HostIdentityAnchor"})
+    );
+    assert_eq!(
+        AnchorType::HostIdentityAnchor.as_str(),
+        "HostIdentityAnchor"
+    );
+    let subject = AnchorSubject::Host("host_abc".into());
+    assert_eq!(
+        serde_json::to_value(&subject).unwrap(),
+        json!({"kind":"Host","value":"host_abc"})
+    );
+    assert_eq!(
+        serde_json::from_value::<AnchorSubject>(json!({"kind":"Host","value":"host_abc"})).unwrap(),
+        subject
+    );
+}
+
+#[test]
 fn typed_subject_wire_shape_and_roundtrip() {
     let email = AnchorSubject::Email("alice@example.com".into());
     assert_eq!(
