@@ -60,6 +60,10 @@ fn scoped_create_options_are_api_compilable() {
         public_payload: Some(json!({"enc_pub_b64":"AAAA"})),
         service_id: Some("service:base".into()),
         idempotency_key: None,
+        profile: None,
+        issuer_host: None,
+        issuer_host_proof: None,
+        subject_host: None,
     };
     assert!(options.subject.is_some());
     assert!(options.public_payload.is_some());

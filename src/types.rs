@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use did_sdk::host::{HostExecutionProof, HostRef};
+
 pub use did_sdk::anchor::{
     AnchorProfileClass, AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor,
 };
@@ -123,6 +125,18 @@ pub struct AnchorCreateOptions {
     /// honor it (CO-B); absent keeps the legacy non-idempotent behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// Optional exact host-grounded Anchor profile ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Optional Host that executed the issuer's Anchor claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_host: Option<HostRef>,
+    /// Optional issuer Host execution proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_host_proof: Option<HostExecutionProof>,
+    /// Optional subject HostID for Address-associated Anchor profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_host: Option<String>,
 }
 
 /// Public, subject-scoped anchor projection returned by chain-owner's list API.

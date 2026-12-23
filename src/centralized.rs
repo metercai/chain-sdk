@@ -23,7 +23,7 @@ use crate::{
     AttestedHostIdentityStatus, AttestedParticipant, AttestedService, ChainSdk, ChainSdkError,
     DidDocument, DidRecord, Ed25519PublicKey, Ed25519Signature, EventData, HealthStatus,
     HostBindingClaims, HostExecutionProof, HostIdentityAnchor, HostIdentityAnchorRegistration,
-    ParticipantRecord, PrincipalHostBinding, SdkCore, SdkRole, Unsubscribe,
+    HostRef, ParticipantRecord, PrincipalHostBinding, SdkCore, SdkRole, Unsubscribe,
 };
 
 const MAX_ANCHOR_CACHE_ENTRIES: usize = 1024;
@@ -259,6 +259,14 @@ struct CreateAnchorBody<'a> {
     service_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     idempotency_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issuer_host: Option<&'a HostRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issuer_host_proof: Option<&'a HostExecutionProof>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject_host: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -856,6 +864,10 @@ impl ChainSdk for CentralizedChainSdk {
             public_payload: options.public_payload.as_ref(),
             service_id: options.service_id.as_deref(),
             idempotency_key: options.idempotency_key.as_deref(),
+            profile: options.profile.as_deref(),
+            issuer_host: options.issuer_host.as_ref(),
+            issuer_host_proof: options.issuer_host_proof.as_ref(),
+            subject_host: options.subject_host.as_deref(),
         };
         let idempotent = options.idempotency_key.is_some();
         let mut attempt = 0usize;

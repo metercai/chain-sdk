@@ -74,6 +74,10 @@ fn anchor_record_subject_and_public_payload_roundtrip() {
         subject: Some(AnchorSubject::Email("alice@example.com".into())),
         public_payload: Some(json!({"enc_pub_b64": "AAAA"})),
         service_id: Some("service:base".into()),
+        profile: None,
+        issuer_host: None,
+        issuer_host_proof: None,
+        subject_host: None,
     };
     let value = serde_json::to_value(&record).unwrap();
     assert_eq!(
@@ -100,6 +104,10 @@ fn optional_anchor_fields_are_omitted_when_absent() {
         subject: None,
         public_payload: None,
         service_id: None,
+        profile: None,
+        issuer_host: None,
+        issuer_host_proof: None,
+        subject_host: None,
     };
     let value = serde_json::to_value(&record).unwrap();
     assert!(value.get("subject").is_none());

@@ -335,6 +335,10 @@ fn parse_anchor_intent(
             public_payload: intent.public_payload.clone(),
             service_id: intent.service_id.clone(),
             idempotency_key: intent.idempotency_key.clone(),
+            profile: None,
+            issuer_host: None,
+            issuer_host_proof: None,
+            subject_host: None,
         },
     ))
 }

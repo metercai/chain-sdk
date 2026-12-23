@@ -618,6 +618,10 @@ impl ChainSdk for MockChainSdk {
                 subject: subject.clone(),
                 public_payload: public_payload.clone(),
                 service_id: options.service_id.clone(),
+                profile: options.profile.clone(),
+                issuer_host: options.issuer_host.clone(),
+                issuer_host_proof: options.issuer_host_proof.clone(),
+                subject_host: options.subject_host.clone(),
             };
             state.anchors.insert(anchor_id.clone(), record);
             anchor_id

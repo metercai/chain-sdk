@@ -25,6 +25,10 @@ fn fixture() -> (AttestedAnchor, &'static str) {
         subject: None,
         public_payload: None,
         service_id: None,
+        profile: None,
+        issuer_host: None,
+        issuer_host_proof: None,
+        subject_host: None,
     };
     let anchor_json = serde_json::to_string(&record).unwrap();
     let nonce = "bm9uY2U";

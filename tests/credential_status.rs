@@ -48,6 +48,7 @@ fn credential(status: Option<serde_json::Value>) -> VerifiableCredential {
         proof: None,
         credential_status: status,
         anchor_id: None,
+        host_proof: None,
     }
 }
 

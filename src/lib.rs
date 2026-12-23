@@ -73,7 +73,7 @@ pub use did_adapter::ChainDidWebResolver;
 pub use did_sdk;
 pub use did_sdk::host::{
     AttestedHostIdentityStatus, HostBindingClaims, HostContext, HostExecutionProof,
-    HostIdentityAnchor, HostRuntime, PrincipalHostBinding,
+    HostIdentityAnchor, HostRef, HostRuntime, PrincipalHostBinding,
 };
 pub use did_sdk::keyvault_core;
 pub use did_sdk::{

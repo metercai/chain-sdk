@@ -29,6 +29,7 @@ fn credential() -> VerifiableCredential {
         }),
         credential_status: None,
         anchor_id: Some("anchor:1".into()),
+        host_proof: None,
     }
 }
 

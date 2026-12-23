@@ -6,8 +6,8 @@ use chain_sdk::config::{
     ChainSdkConfig, ChainSdkMode, DidConfig, KeyVaultConfig, ParticipantConfig, SdkRole,
 };
 use chain_sdk::{
-    AnchorCreateOptions, AnchorSubject, AnchorType, ChainSdk, MockState,
-    build_mock_chain_sdk_with_state,
+    AnchorCreateOptions, AnchorSubject, AnchorType, ChainSdk, HostExecutionProof, HostRef,
+    MockState, build_mock_chain_sdk_with_state,
 };
 use serde_json::json;
 
@@ -45,6 +45,57 @@ fn fixture_state() -> MockState {
 }
 
 #[tokio::test]
+async fn scoped_create_retains_host_evidence_fields() {
+    let sdk = build_mock_chain_sdk_with_state(&issuer_config(), fixture_state()).unwrap();
+    let host_id = format!("host_{}", "11".repeat(32));
+    let issuer_host = HostRef {
+        host_id: host_id.clone(),
+        host_did: "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP".into(),
+        host_key_binding_hash: format!("blake2b:{}", "22".repeat(32)),
+        generation: 1,
+    };
+    let host_proof = HostExecutionProof {
+        profile: "host.execution-proof/v1".into(),
+        purpose: "anchor.key-encryption.issue".into(),
+        payload_hash: format!("blake2b:{}", "33".repeat(32)),
+        host_id,
+        host_did: issuer_host.host_did.clone(),
+        host_key_binding_hash: issuer_host.host_key_binding_hash.clone(),
+        generation: 1,
+        issued_at: 1_700_000_000,
+        nonce: "ab".repeat(32),
+        signature: vec![0u8; 64],
+    };
+    let anchor_id = sdk
+        .create_anchor_with_options(
+            AnchorType::KeyEncryption,
+            "blake2b:hostev",
+            0,
+            AnchorCreateOptions {
+                subject: Some(AnchorSubject::Email("alice@example.com".into())),
+                public_payload: Some(json!({"enc_pub_b64": "AAAA"})),
+                service_id: Some("service:base".into()),
+                profile: Some("anchor.key-encryption/v1".into()),
+                issuer_host: Some(issuer_host.clone()),
+                issuer_host_proof: Some(host_proof.clone()),
+                subject_host: Some(format!("host_{}", "44".repeat(32))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let record = sdk.get_anchor(&anchor_id).await.unwrap();
+    assert_eq!(record.profile.as_deref(), Some("anchor.key-encryption/v1"));
+    assert_eq!(record.issuer_host, Some(issuer_host));
+    assert_eq!(record.issuer_host_proof, Some(host_proof));
+    assert_eq!(
+        record.subject_host.as_deref(),
+        Some(format!("host_{}", "44".repeat(32)).as_str())
+    );
+}
+
+#[tokio::test]
 async fn scoped_create_persists_subject_and_public_payload() {
     let sdk = build_mock_chain_sdk_with_state(&issuer_config(), fixture_state()).unwrap();
     let anchor_id = sdk
@@ -57,6 +108,10 @@ async fn scoped_create_persists_subject_and_public_payload() {
                 public_payload: Some(json!({"enc_pub_b64": "AAAA"})),
                 service_id: Some("service:base".into()),
                 idempotency_key: None,
+                profile: None,
+                issuer_host: None,
+                issuer_host_proof: None,
+                subject_host: None,
             },
         )
         .await
@@ -129,6 +184,10 @@ async fn subject_listing_is_filtered_to_active_subject_matches() {
                 public_payload: Some(json!({"enc_pub_b64": "AAAA"})),
                 service_id: None,
                 idempotency_key: None,
+                profile: None,
+                issuer_host: None,
+                issuer_host_proof: None,
+                subject_host: None,
             },
         )
         .await
