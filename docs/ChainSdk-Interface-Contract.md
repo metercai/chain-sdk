@@ -2,8 +2,8 @@
 
 | Item | Value |
 |---|---|
-| Package | `chain-sdk` `0.5.1` |
-| Base | single `did-sdk` `0.6.0` |
+| Package | `chain-sdk` `0.6.0` |
+| Base | single `did-sdk` `0.7.0` |
 | Nature | server-side Rust library (`ChainSdk` contract over Mock/Centralized backends) |
 | Backends | `Mock`, `Centralized`; the `Chain` backend is not implemented |
 | Normative | This document is the normative source for the chain-sdk public interface, role/capability gates, key namespaces, backend boundary behavior, attestation policy and service-issuance/verification integration. did-sdk-owned types, hashing, proof formats and key storage are defined by the did-sdk contract. |
