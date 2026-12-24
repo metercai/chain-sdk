@@ -9,6 +9,7 @@
 //! mini_cli register-service <endpoint> <service_id> <operator_key_id> [service_kind]
 //! mini_cli register-service-dids <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>
 //! mini_cli enroll-gateway-host <service_id> <host_home> <authority_did>
+//! mini_cli register-service-dids-remote <chain_owner> <service_id> <issuer_did> <operator_key_id> <admin_token>
 //! ```
 //!
 //! `enroll-gateway-host` resolves the Gateway chain-sdk actor from `CHAIN_SDK_CONFIG_FILE`
@@ -35,6 +36,7 @@ use chain_sdk::did_sdk::provider::{
     ServiceIdentityBindingAuthoritySigner, ServiceIdentityBindingClaims,
     issue_service_identity_binding,
 };
+use chain_sdk::did_sdk::{ProviderAuthorityProof, SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME};
 use chain_sdk::{
     AnchorType, LocalServiceIdentity, PrincipalHostBinding, ServiceDidRole, build_chain_sdk,
 };
@@ -127,6 +129,31 @@ async fn run() -> Result<(), String> {
                 &issuer_did,
                 &operator_key,
                 &host_home,
+            )
+            .await
+        }
+        "register-service-dids-remote" => {
+            let chain_owner = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service-dids-remote <chain_owner> <service_id> <issuer_did> <operator_key_id> <admin_token>".to_string()
+            })?;
+            let service_id = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service-dids-remote <chain_owner> <service_id> <issuer_did> <operator_key_id> <admin_token>".to_string()
+            })?;
+            let issuer_did = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service-dids-remote <chain_owner> <service_id> <issuer_did> <operator_key_id> <admin_token>".to_string()
+            })?;
+            let operator_key = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service-dids-remote <chain_owner> <service_id> <issuer_did> <operator_key_id> <admin_token>".to_string()
+            })?;
+            let admin_token = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service-dids-remote <chain_owner> <service_id> <issuer_did> <operator_key_id> <admin_token>".to_string()
+            })?;
+            register_service_dids_remote_command(
+                &chain_owner,
+                &service_id,
+                &issuer_did,
+                &operator_key,
+                &admin_token,
             )
             .await
         }
@@ -474,6 +501,110 @@ async fn register_service_dids_impl(
             vault,
         )
         .await?;
+    }
+    Ok(())
+}
+
+async fn register_service_dids_remote_command(
+    chain_owner: &str,
+    service_id: &str,
+    issuer_did: &str,
+    operator_key_id: &str,
+    admin_token: &str,
+) -> Result<(), String> {
+    let (config, vault, operator, operator_key) = operator_context(operator_key_id).await?;
+    let service = open_service_identity(&config, vault.clone(), service_id).await?;
+    let client = reqwest::Client::new();
+    let host_ref_value: Value = client
+        .get(format!("{chain_owner}/host-authority"))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?
+        .json()
+        .await
+        .map_err(|error| error.to_string())?;
+    let host_ref: chain_sdk::did_sdk::host::HostRef = serde_json::from_value(
+        host_ref_value
+            .get("host_ref")
+            .cloned()
+            .ok_or_else(|| "chain-owner /host-authority has no host_ref".to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    let authority = OperatorServiceBindingAuthority {
+        authority: operator.to_string(),
+        operator_key: operator_key.clone(),
+        vault: vault.clone(),
+    };
+    for (did, role, binding_target, roles) in [
+        (
+            issuer_did.to_string(),
+            ServiceDidRole::Issuer,
+            "issuer_did",
+            vec!["issuer".to_string()],
+        ),
+        (
+            service.active_did.clone(),
+            ServiceDidRole::Service,
+            "service_did",
+            vec!["service".to_string()],
+        ),
+    ] {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_secs();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_nanos();
+        let claims = ServiceIdentityBindingClaims {
+            binding_id: format!("m3-{binding_target}-{now}-{nonce}"),
+            service_id: service_id.to_string(),
+            subject_did: did.clone(),
+            binding_target: binding_target.to_string(),
+            roles,
+            scope_kind: "system".into(),
+            scope_id: service_id.to_string(),
+            authority_kind: "chain_account".into(),
+            authority: operator.to_string(),
+            issued_at: now,
+            valid_from: now.max(1),
+            valid_until: None,
+            epoch: 1,
+            issuer_host: host_ref.clone(),
+        };
+        let input = claims.signing_input().map_err(|error| error.to_string())?;
+        let signature = authority
+            .sign_service_identity_binding_claims(&input)
+            .await
+            .map_err(|error| error.to_string())?;
+        let authority_proof = ProviderAuthorityProof {
+            scheme: SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME.into(),
+            data: json!({
+                "signer": authority.authority(),
+                "signature": hex::encode(signature),
+            }),
+        };
+        let response = client
+            .post(format!("{chain_owner}/platform/service-dids"))
+            .bearer_auth(admin_token)
+            .json(&json!({
+                "service_id": service_id,
+                "did": did,
+                "role": role,
+                "claims": claims,
+                "authority_proof": authority_proof,
+            }))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "chain-owner SIB bootstrap returned {}: {}",
+                response.status(),
+                response.text().await.unwrap_or_default()
+            ));
+        }
     }
     Ok(())
 }
