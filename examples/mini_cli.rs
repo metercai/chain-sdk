@@ -6,7 +6,7 @@
 //! mini_cli get-anchor <anchor_id>     # 查询锚定
 //! mini_cli create-anchor <type> <payload_hash> [valid_until]
 //! mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>
-//! mini_cli register-service <endpoint> <service_id> <operator_key_id>
+//! mini_cli register-service <endpoint> <service_id> <operator_key_id> [service_kind]
 //! mini_cli register-service-dids <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>
 //! mini_cli enroll-gateway-host <service_id> <host_home> <authority_did>
 //! ```
@@ -91,18 +91,19 @@ async fn run() -> Result<(), String> {
         }
         "register-service" => {
             let endpoint = args.next().ok_or_else(|| {
-                "usage: mini_cli register-service <endpoint> <service_id> <operator_key_id>"
+                "usage: mini_cli register-service <endpoint> <service_id> <operator_key_id> [service_kind]"
                     .to_string()
             })?;
             let service_id = args.next().ok_or_else(|| {
-                "usage: mini_cli register-service <endpoint> <service_id> <operator_key_id>"
+                "usage: mini_cli register-service <endpoint> <service_id> <operator_key_id> [service_kind]"
                     .to_string()
             })?;
             let operator_key = args.next().ok_or_else(|| {
-                "usage: mini_cli register-service <endpoint> <service_id> <operator_key_id>"
+                "usage: mini_cli register-service <endpoint> <service_id> <operator_key_id> [service_kind]"
                     .to_string()
             })?;
-            register_service_command(&endpoint, &service_id, &operator_key).await
+            let service_kind = args.next().unwrap_or_else(|| "base_gateway".to_string());
+            register_service_command(&endpoint, &service_id, &operator_key, &service_kind).await
         }
         "register-service-dids" => {
             let endpoint = args.next().ok_or_else(|| {
@@ -384,6 +385,7 @@ async fn register_service_record(
     client: &reqwest::Client,
     endpoint: &str,
     service_id: &str,
+    service_kind: &str,
     operator: &str,
     operator_key: &KeyId,
     vault: &Arc<dyn KeyVault>,
@@ -393,7 +395,7 @@ async fn register_service_record(
         endpoint,
         "register_service",
         "/services",
-        &json!({"service_id": service_id, "service_kind": "base_gateway"}),
+        &json!({"service_id": service_id, "service_kind": service_kind}),
         operator,
         operator_key,
         vault,
@@ -480,6 +482,7 @@ async fn register_service_command(
     endpoint: &str,
     service_id: &str,
     operator_key_id: &str,
+    service_kind: &str,
 ) -> Result<(), String> {
     let (_config, vault, operator, operator_key) = operator_context(operator_key_id).await?;
     let client = reqwest::Client::new();
@@ -487,6 +490,7 @@ async fn register_service_command(
         &client,
         endpoint,
         service_id,
+        service_kind,
         &operator,
         &operator_key,
         &vault,
@@ -534,6 +538,7 @@ async fn bootstrap_service(
         &client,
         endpoint,
         service_id,
+        "base_gateway",
         &operator,
         &operator_key,
         &vault,
