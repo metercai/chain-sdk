@@ -2,7 +2,7 @@
 
 | Item | Value |
 |---|---|
-| Package | `chain-sdk` `0.6.0` |
+| Package | `chain-sdk` `0.7.0` |
 | Base | single `did-sdk` `0.7.0` |
 | Nature | server-side Rust library (`ChainSdk` contract over Mock/Centralized backends) |
 | Backends | `Mock`, `Centralized`; the `Chain` backend is not implemented |
@@ -716,7 +716,7 @@ Defaults include `mode = "mock"`, `role = "verifier"`, `participant_id = 0`, `ca
 
 ### 8.4 Build
 
-- Rust 1.88, edition 2024, `resolver = "3"`; `did-sdk` is pinned to `0.6.0` (tag `v0.6.0`). `chain-sdk` re-exports `did_sdk`, `did_sdk::keyvault_core`, and the did-sdk types named in its API.
+- Rust 1.88, edition 2024, `resolver = "3"`; `did-sdk` is pinned to `0.7.0` (tag `v0.7.0`). `chain-sdk` re-exports `did_sdk`, `did_sdk::keyvault_core`, and the did-sdk types named in its API.
 - TLS uses `reqwest` with rustls and `tokio-tungstenite` with webpki roots; `native-tls`/`openssl` are not used.
 - There is no chain/subxt dependency in this version.
 

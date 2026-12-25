@@ -1,6 +1,6 @@
 [package]
 name = "chain-sdk"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -25,7 +25,7 @@ development-chain-owner-roots = ["did-sdk/development-chain-owner-roots"]
 test-host-provider = ["did-sdk/test-host-provider"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
