@@ -115,7 +115,7 @@ pub struct AnchorCreateOptions {
     /// Typed G9 subject.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<AnchorSubject>,
-    /// Optional public payload (for example KeyEncryption `enc_pub_b64`).
+    /// Optional public payload (for example a retired encryption claim `enc_pub_b64`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_payload: Option<serde_json::Value>,
     /// Stable ServiceID for this anchor (M3 Self Identity supplement; AIMail M3 anchors require it).
