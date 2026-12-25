@@ -9,7 +9,6 @@ mode = "centralized"           # mock / centralized
 role = "issuer"                # verifier / issuer（不保留 app 别名）
 participant_id = 4
 cache_ttl_secs = 300
-# attestation_trust_root = "did:key:..."  # Centralized verified anchor reads 必需
 # 以下字段保留但本预发布无运行时效果：
 # chain_endpoint = "wss://rpc.identity-chain.com:9944"
 # require_finalized_node = true
