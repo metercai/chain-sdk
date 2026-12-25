@@ -11,7 +11,7 @@
 
 ## Related contract
 
-[DidSdk Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) is the normative contract for the `did-sdk` base that this library builds on: DID methods, VC wallet/storage, `VerifiableCredential`/`VerifiablePresentation`/`Disclosure`, `VerificationReason`, VC/SD hashing and signing inputs, `KeyVault`/`keyvault-core`, `self-identity` (`SelfIdentityManager`), the did-sdk `SelfIdentityBindingProvider`, and the shared anchor evidence verification layer (`AnchorRecord`/`AttestedAnchor`/`TrustAnchorStore` and the G8 proof, lifecycle and VC-binding checks).
+[DidSdk Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) is the normative contract for the `did-sdk` base that this library builds on: DID methods, VC wallet/storage, `VerifiableCredential`/`VerifiablePresentation`/`Disclosure`, `VerificationReason`, VC/SD hashing and signing inputs, `KeyVault`/`keyvault-core`, `self-identity` (`SelfIdentityManager`), the did-sdk `SelfIdentityBindingProvider`, and the shared anchor evidence verification layer (`AnchorRecord`/`AttestedAnchor`, `AnchorProofRoots`/`AnchorVerifier` and the G8 proof, lifecycle and VC-binding checks).
 
 **Trust-model position.** `ServiceID` and `participant_id` are stable Principal identifiers in
 the chain-owner model; a `ServiceDID`, `IssuerDID` or `controller_did` is a key expression. Anchor
@@ -36,7 +36,7 @@ There is one did-sdk base for both user-side and service-side use. chain-sdk is 
 | Concern | Owner |
 |---|---|
 | DID methods (`did:key`/`did:peer`), VC wallet/storage, VC/VP/disclosure verification mechanics, SD hashing, VC/VP signing inputs and proofs | did-sdk |
-| Anchor evidence types (`AnchorRecord`, `AnchorSubject`, `AnchorType`, `AnchorProfileClass`, `AnchorProof`, `AttestedAnchor`), G8 attestation verification, anchor lifecycle/VC-binding checks and `TrustAnchorStore` | did-sdk; chain-sdk re-exports the types and delegates verification |
+| Anchor evidence types (`AnchorRecord`, `AnchorSubject`, `AnchorType`, `AnchorProfileClass`, `AnchorProof`, `AttestedAnchor`), G8 attestation verification, anchor lifecycle/VC-binding checks and `AnchorProofRoots`/`AnchorVerifier` | did-sdk; chain-sdk re-exports the types and delegates verification |
 | Anchor and participant reads/writes, self-management, chain DID-record resolution, assertion signing, event subscription | chain-sdk |
 | VC selective-disclosure issuance/verification coordination with chain anchors, issuer authorization and credential status | chain-sdk (delegating the VC/SD mechanics to did-sdk) |
 | ServiceID (`did:web`) role bindings and stateless service signing | chain-sdk `ServiceIdentity` / `ServiceRoleBinding` / `ServiceSigner`; ServiceID DID documents are resolved, never stored |
@@ -523,10 +523,10 @@ registry provides. chain-sdk keeps no local ServiceDID/IssuerDID active or inact
 
 ### 6.2 Anchor attestation
 
-`verify_attested_anchor(attested, expected_anchor_id, expected_nonce, trust_root)` is a thin
-chain-sdk adapter over `did_sdk::anchor::verify_attested_anchor`; it maps all shared
-`AnchorVerificationError` values to `ChainSdkError::AttestationInvalid`. The shared verifier is
-the single implementation. It verifies:
+There is no chain-sdk-owned anchor verification implementation. `get_anchor_attested` builds
+`AnchorProofRoots` from the configured `attestation_trust_root` and runs did-ddk's
+`AnchorProofV1Verifier` proof stage with an explicit `Expectation`; proof failures map to
+`ChainSdkError::AttestationInvalid`. It verifies:
 
 - `proof.version == 1`;
 - `proof.nonce` equals the caller's expected nonce;
@@ -534,11 +534,11 @@ the single implementation. It verifies:
 - `anchor_json` parses as `AnchorRecord` and its `anchor_id` equals the requested id;
 - Ed25519 proof over `AnchorProof-v1\n{nonce}\n{attested_at}\n{anchor_json}` with the pinned `did:key` public key and the hex-encoded signature.
 
-Failures are `AttestationInvalid` at this service-side adapter. The trust root is a `did:key`
-configured as `attestation_trust_root`; when present it must decode as a did:key, and rotation
-requires updating the pinned value. The signer is external to chain-sdk. The shared did-sdk
-verifier also exposes a source-bound multi-root `TrustAnchorStore` for client hosts; chain-sdk's
-single-endpoint service configuration continues to use one configured root in this release.
+The trust root is a `did:key` configured as `attestation_trust_root`; when present it must
+decode as a did:key, and rotation requires updating the pinned value. The signer is external to
+chain-sdk. Product anchor verification against the Host's signed `AnchorProofRoots` uses
+did-ddk's two-stage `AnchorVerifier` through the raw `get_anchor_attested_evidence` path; the
+source-bound trust store and its direct-evidence helper API are removed.
 
 `AnchorRecord` is the Anchor Credential and `proof` is the G8 Proof over its exact JSON;
 verification of the proof, lifecycle and VC binding is not by itself complete VC acceptance.

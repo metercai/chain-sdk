@@ -226,7 +226,7 @@ async fn permanent_anchor_cannot_be_renewed() {
 async fn unregistered_anchor_type_is_rejected() {
     let sdk = issuer_with_fixture();
     let error = sdk
-        .create_anchor(AnchorType::Custom("NotRegistered".into()), "h", 0)
+        .create_anchor(AnchorType::HostIdentityAnchor, "h", 0)
         .await
         .unwrap_err();
     assert!(matches!(error, ChainSdkError::AnchorTypeNotRegistered(_)));

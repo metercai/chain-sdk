@@ -216,19 +216,19 @@ async fn unregistered_anchor_type_uses_details() {
             "code": "ANCHOR_TYPE_NOT_REGISTERED",
             "message": "not registered",
             "request_id": "req-2",
-            "details": { "anchor_type": { "kind": "Custom", "name": "Contract" } }
+            "details": { "anchor_type": { "kind": "HostIdentityAnchor" } }
         })))
         .mount(&server)
         .await;
 
     let error = sdk(&server)
         .await
-        .create_anchor(AnchorType::Custom("Contract".into()), "blake2b:aa", 0)
+        .create_anchor(AnchorType::HostIdentityAnchor, "blake2b:aa", 0)
         .await
         .unwrap_err();
     assert!(matches!(
         error,
-        ChainSdkError::AnchorTypeNotRegistered(AnchorType::Custom(name)) if name == "Contract"
+        ChainSdkError::AnchorTypeNotRegistered(AnchorType::HostIdentityAnchor)
     ));
 }
 

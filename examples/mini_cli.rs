@@ -196,7 +196,7 @@ async fn run() -> Result<(), String> {
                 .unwrap_or(0);
             let sdk = sdk()?;
             let anchor_id = sdk
-                .create_anchor(parse_anchor_type(&anchor_type), &payload_hash, valid_until)
+                .create_anchor(parse_anchor_type(&anchor_type)?, &payload_hash, valid_until)
                 .await
                 .map_err(|error| error.to_string())?;
             println!("{anchor_id}");
@@ -293,8 +293,8 @@ async fn open_fixture_host(host_home: &str) -> Result<(HostRuntime, HostContext)
         .map_err(|error| format!("create fixture Host home {}: {error}", home.display()))?;
     let mut config = chain_sdk::did_sdk::DidSdkConfig::default();
     config.store_root = home.join("store");
-    config.store_scope = chain_sdk::did_sdk::StoreScope::for_host_home(&home)
-        .map_err(|error| error.to_string())?;
+    config.store_scope =
+        chain_sdk::did_sdk::StoreScope::for_host_home(&home).map_err(|error| error.to_string())?;
     config.password_file = home.join("store.password");
     let store = config.open_store().map_err(|error| error.to_string())?;
     let runtime = match HostRuntime::open_main_with_store(&home, &store).await {
@@ -302,11 +302,11 @@ async fn open_fixture_host(host_home: &str) -> Result<(HostRuntime, HostContext)
         Err(_) => HostRuntime::initialize_main_with_store(&home, &store)
             .await
             .map_err(|error| {
-            format!(
-                "open or initialize fixture Host at {}: {error}",
-                home.display()
-            )
-        })?,
+                format!(
+                    "open or initialize fixture Host at {}: {error}",
+                    home.display()
+                )
+            })?,
     };
     let context = runtime.context();
     Ok((runtime, context))
@@ -706,17 +706,13 @@ async fn signed_post(
     Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({"status": status.as_u16()})))
 }
 
-fn parse_anchor_type(value: &str) -> AnchorType {
+fn parse_anchor_type(value: &str) -> Result<AnchorType, String> {
     match value {
-        "EmailBinding" => AnchorType::EmailBinding,
-        "DomainControl" => AnchorType::DomainControl,
-        "DidDocument" => AnchorType::DidDocument,
-        "Warrant" => AnchorType::Warrant,
-        "Delegation" => AnchorType::Delegation,
-        "OrgMembership" => AnchorType::OrgMembership,
-        "IssuedVc" => AnchorType::IssuedVc,
-        "GatewayAccess" => AnchorType::GatewayAccess,
-        other => AnchorType::Custom(other.to_string()),
+        "EmailBinding" => Ok(AnchorType::EmailBinding),
+        "DomainControl" => Ok(AnchorType::DomainControl),
+        "IssuedVc" => Ok(AnchorType::IssuedVc),
+        "HostIdentityAnchor" => Ok(AnchorType::HostIdentityAnchor),
+        other => Err(format!("unknown anchor type: {other}")),
     }
 }
 

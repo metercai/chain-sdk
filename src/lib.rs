@@ -55,8 +55,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 pub use attestation::{
-    ATTESTATION_MAX_CLOCK_SKEW_SECS, verify_attested_anchor, verify_attested_participant,
-    verify_attested_service,
+    ATTESTATION_MAX_CLOCK_SKEW_SECS, verify_attested_participant, verify_attested_service,
 };
 pub use canonical::canonical_json;
 pub use centralized::CentralizedChainSdk;

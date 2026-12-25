@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use async_lock::RwLock;
 use async_trait::async_trait;
 use base64::Engine as _;
+use did_sdk::{
+    AnchorEvidence, AnchorProofRoots, AnchorProofV1Verifier, AnchorProofVerifier, Expectation,
+};
 use futures::{SinkExt, StreamExt};
 use reqwest::{Client, StatusCode, Url};
 use serde::de::DeserializeOwned;
@@ -826,7 +829,16 @@ impl ChainSdk for CentralizedChainSdk {
     ) -> Result<AttestedAnchor, ChainSdkError> {
         let trust_root = self.attestation_trust_root()?;
         let attested = self.get_anchor_attested_evidence(anchor_id, nonce).await?;
-        crate::verify_attested_anchor(&attested, anchor_id, nonce, trust_root)?;
+        let roots = AnchorProofRoots::from_dids([trust_root]).map_err(|error| {
+            ChainSdkError::AttestationInvalid(format!("attestation trust root: {error}"))
+        })?;
+        let evidence = AnchorEvidence {
+            anchor_json: attested.anchor_json.clone(),
+            proof: attested.proof.clone(),
+        };
+        AnchorProofV1Verifier
+            .verify(&evidence, &Expectation::new(anchor_id, nonce), &roots)
+            .map_err(|error| ChainSdkError::AttestationInvalid(error.to_string()))?;
         Ok(attested)
     }
 

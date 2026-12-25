@@ -6,35 +6,12 @@ use did_sdk::anchor::AnchorVerificationError;
 use did_sdk::keyvault_core::crypto::{decode_did_key_pubkey, ed25519};
 
 use crate::service_identity::ServiceIdentity;
-use crate::{
-    AnchorRecord, AttestedAnchor, AttestedParticipant, AttestedService, ChainSdkError,
-    ParticipantRecord,
-};
+use crate::{AttestedParticipant, AttestedService, ChainSdkError, ParticipantRecord};
 
 /// Maximum accepted clock difference for participant/service attestation
 /// timestamps. The nonce remains the primary replay protection; this bounds
 /// stale/future signed evidence.
 pub const ATTESTATION_MAX_CLOCK_SKEW_SECS: u64 = 300;
-
-/// Verify a chain-owner attestation against a pinned signer and the caller's request context.
-///
-/// This is a thin adapter over the shared did-sdk verification implementation. Checks version,
-/// nonce binding, signer pin, anchor id, exact `anchor_json`, and the `AnchorProof-v1`
-/// Ed25519 signature. Returns the parsed anchor record.
-pub fn verify_attested_anchor(
-    attested: &AttestedAnchor,
-    expected_anchor_id: &str,
-    expected_nonce: &str,
-    trust_root: &str,
-) -> Result<AnchorRecord, ChainSdkError> {
-    did_sdk::anchor::verify_attested_anchor(
-        attested,
-        expected_anchor_id,
-        expected_nonce,
-        trust_root,
-    )
-    .map_err(|error| ChainSdkError::AttestationInvalid(error.to_string()))
-}
 
 /// Verify a participant attestation against the pinned signer and request context.
 ///
@@ -191,13 +168,5 @@ pub(crate) fn map_anchor_verification_error(error: AnchorVerificationError) -> C
             ChainSdkError::DisclosureMissing("VC has no anchor_id".into())
         }
         E::InvalidCredential(message) => ChainSdkError::InvalidArgument(message),
-        E::UnsupportedVersion(_)
-        | E::NonceMismatch
-        | E::SignerMismatch { .. }
-        | E::UntrustedSigner { .. }
-        | E::InvalidProof(_)
-        | E::InvalidAnchorJson(_)
-        | E::InvalidTrustAnchor(_)
-        | E::NoTrustedSigner(_) => ChainSdkError::AttestationInvalid(error.to_string()),
     }
 }
