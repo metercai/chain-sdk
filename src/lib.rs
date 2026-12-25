@@ -286,6 +286,21 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
         nonce: &str,
     ) -> Result<AttestedAnchor, ChainSdkError>;
 
+    /// Fetch the chain-owner anchor evidence without validating its AnchorProof.
+    ///
+    /// Low-level read for callers that verify AnchorProofs themselves with did-ddk's
+    /// `AnchorVerifier` against Host trust roots. The returned evidence is untrusted until
+    /// verified. The default fails closed so existing backends remain compatible.
+    async fn get_anchor_attested_evidence(
+        &self,
+        _anchor_id: &str,
+        _nonce: &str,
+    ) -> Result<AttestedAnchor, ChainSdkError> {
+        Err(ChainSdkError::Unsupported(
+            "get_anchor_attested_evidence".into(),
+        ))
+    }
+
     /// Request a fresh G8-signed Host currentness status for `host_id`.
     ///
     /// The returned wrapper is unverified chain-owner evidence. Client-side verification

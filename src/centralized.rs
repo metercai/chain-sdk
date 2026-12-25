@@ -804,19 +804,28 @@ impl ChainSdk for CentralizedChainSdk {
         port.resolve_did_web(did).await
     }
 
+    async fn get_anchor_attested_evidence(
+        &self,
+        anchor_id: &str,
+        nonce: &str,
+    ) -> Result<AttestedAnchor, ChainSdkError> {
+        Self::validate_attestation_nonce(nonce)?;
+        let mut url = self.url(&["anchors", anchor_id, "attested"])?;
+        url.query_pairs_mut().append_pair("nonce", nonce);
+        let attested = self
+            .fetch_optional::<AttestedAnchor>(url, "get_anchor_attested_evidence")
+            .await?
+            .ok_or_else(|| ChainSdkError::AnchorNotFound(anchor_id.to_string()))?;
+        Ok(attested)
+    }
+
     async fn get_anchor_attested(
         &self,
         anchor_id: &str,
         nonce: &str,
     ) -> Result<AttestedAnchor, ChainSdkError> {
         let trust_root = self.attestation_trust_root()?;
-        Self::validate_attestation_nonce(nonce)?;
-        let mut url = self.url(&["anchors", anchor_id, "attested"])?;
-        url.query_pairs_mut().append_pair("nonce", nonce);
-        let attested = self
-            .fetch_optional::<AttestedAnchor>(url, "get_anchor_attested")
-            .await?
-            .ok_or_else(|| ChainSdkError::AnchorNotFound(anchor_id.to_string()))?;
+        let attested = self.get_anchor_attested_evidence(anchor_id, nonce).await?;
         crate::verify_attested_anchor(&attested, anchor_id, nonce, trust_root)?;
         Ok(attested)
     }

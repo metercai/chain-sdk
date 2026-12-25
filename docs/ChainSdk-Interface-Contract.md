@@ -123,6 +123,11 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
         anchor_id: &str,
         nonce: &str,
     ) -> Result<AttestedAnchor, ChainSdkError>;
+    async fn get_anchor_attested_evidence(
+        &self,
+        anchor_id: &str,
+        nonce: &str,
+    ) -> Result<AttestedAnchor, ChainSdkError>;
     // default implementation; see §7.4
     async fn get_host_identity_status(
         &self,
@@ -434,7 +439,7 @@ The Centralized backend speaks to the configured chain service. This contract de
 
 - **Endpoint and transport.** `centralized_endpoint` is required. The endpoint must use `https`, except that loopback `http` is allowed (`localhost` or a loopback IP). The HTTP client has a 10-second timeout; the event stream uses a WebSocket derived from the configured endpoint.
 - **Reads.** `get_anchor` caches successful anchor reads for `cache_ttl_secs` (0 disables; at most 1024 entries, stale/oldest entries evicted). `revoke_anchor` and `renew_anchor` invalidate the affected cache entry. `get_anchor_fresh` bypasses the cache. Optional lookups return `Ok(None)` for a missing participant-by-DID or chain DID record; missing required anchors/participants return `AnchorNotFound`/`ParticipantNotFound`.
-- **Authenticated verification reads.** `get_anchor_for_verification` generates a fresh 32-byte nonce (base64url, no padding) and uses the attested read; it never uses the cache. `get_anchor_attested` requires `attestation_trust_root`, validates that the nonce is 1–256 characters, reads the attested anchor, and verifies the proof before returning. A present but unverifiable response fails with `AttestationInvalid`; a 404 fails with `AnchorNotFound`. Both paths fail closed with `ConfigError` when the trust root is not configured, regardless of capability flags. `preflight` reports the missing trust root for `Centralized` with `vc_wallet` enabled.
+- **Authenticated verification reads.** `get_anchor_for_verification` generates a fresh 32-byte nonce (base64url, no padding) and uses the attested read; it never uses the cache. `get_anchor_attested` requires `attestation_trust_root`, validates that the nonce is 1–256 characters, reads the attested anchor, and verifies the proof before returning. `get_anchor_attested_evidence` performs the same raw read and nonce validation without requiring a trust root or verifying the evidence. A present but unverifiable response on the verified path fails with `AttestationInvalid`; a 404 fails with `AnchorNotFound`. The `get_anchor_attested` / verification paths fail closed with `ConfigError` when the trust root is not configured, regardless of capability flags. `preflight` reports the missing trust root for `Centralized` with `vc_wallet` enabled.
 - **Host identity proxy.** `get_host_identity_status` validates the caller nonce (1–256 characters), calls `GET /hosts/{host_id}/identity-status?nonce=...`, and returns the raw `AttestedHostIdentityStatus`; it does not assert a trust root or accept/reject the G8 proof. Clients must verify it locally with did-sdk's preloaded chain-owner roots and generation pin. `register_host_identity_anchor` is Issuer-only, posts the exact Host-signed `HostIdentityAnchor` JSON to `POST /host-identity-anchors` with op `register_host_identity_anchor`, and returns `HostIdentityAnchorRegistration` containing the anchor id and the chain-owner G8 `AttestedAnchor` issued for the write request. chain-sdk does not validate HostBindings, Host proofs or current pointers; chain-owner and client verification remain authoritative. Mock inherits the default `Unsupported` implementations.
 - **Service HostBinding authority proxy.** `offer_service_host_binding` calls
   `POST /service-host-bindings/offer` with op `offer_service_host_binding` and returns the
@@ -543,6 +548,7 @@ separate steps.
 Centered on this:
 
 - `get_anchor_attested` requires a configured trust root and a non-empty, at most 256-character nonce. It requests and verifies the attestation; Mock returns `Unsupported`.
+- `get_anchor_attested_evidence` is the low-level read for callers that verify AnchorProofs themselves with did-ddk's `AnchorVerifier` against Host trust roots. It validates the nonce, returns the raw nonce-bound evidence without consulting `attestation_trust_root` and without verifying it. The default implementation (and Mock) returns `Unsupported`; callers must verify before use.
 - `get_anchor_for_verification` uses the attested path with a fresh nonce on Centralized and the trusted in-process record on Mock.
 - `get_anchor` (including cached reads), `get_anchor_fresh`, the list methods, and discovery participant/service reads do **not** carry attestations.
 
