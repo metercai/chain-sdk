@@ -33,7 +33,7 @@ fn fixture() -> (AttestedAnchor, &'static str) {
     let anchor_json = serde_json::to_string(&record).unwrap();
     let nonce = "bm9uY2U";
     let attested_at = 1_700_000_000u64;
-    let input = format!("AnchorAttestation-v1\n{nonce}\n{attested_at}\n{anchor_json}");
+    let input = format!("AnchorProof-v1\n{nonce}\n{attested_at}\n{anchor_json}");
     let signature = hex::encode(sign_with_seed(&seed, input.as_bytes()));
     let attested = AttestedAnchor {
         anchor_json,

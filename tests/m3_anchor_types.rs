@@ -1,4 +1,4 @@
-//! M3 target wire shapes: KeyEncryption, typed subject, public payload and attested read.
+//! M3 target wire shapes: EmailBinding, typed subject, public payload and attested read.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use chain_sdk::{AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor};
@@ -6,9 +6,9 @@ use serde_json::json;
 
 #[test]
 fn key_encryption_anchor_type_wire_shape() {
-    let value = serde_json::to_value(AnchorType::KeyEncryption).unwrap();
-    assert_eq!(value, json!({"kind": "KeyEncryption"}));
-    assert_eq!(AnchorType::KeyEncryption.as_str(), "KeyEncryption");
+    let value = serde_json::to_value(AnchorType::EmailBinding).unwrap();
+    assert_eq!(value, json!({"kind": "EmailBinding"}));
+    assert_eq!(AnchorType::EmailBinding.as_str(), "EmailBinding");
 }
 
 #[test]
@@ -63,7 +63,7 @@ fn typed_subject_wire_shape_and_roundtrip() {
 fn anchor_record_subject_and_public_payload_roundtrip() {
     let record = AnchorRecord {
         anchor_id: "0x01".into(),
-        anchor_type: AnchorType::KeyEncryption,
+        anchor_type: AnchorType::EmailBinding,
         submitter_id: 1,
         issuer_did: "did:web:issuer.example".into(),
         delegated_by_did: None,

@@ -9,10 +9,10 @@ use serde_json::json;
 fn anchor_type_key_encryption_fixture_matches_the_wire_shape() {
     let value: AnchorType =
         serde_json::from_str(include_str!("fixtures/m3/anchor_type_key_encryption.json")).unwrap();
-    assert_eq!(value, AnchorType::KeyEncryption);
+    assert_eq!(value, AnchorType::EmailBinding);
     assert_eq!(
         serde_json::to_value(&value).unwrap(),
-        json!({"kind":"KeyEncryption"})
+        json!({"kind":"EmailBinding"})
     );
 }
 
@@ -30,7 +30,7 @@ fn anchor_subject_fixtures_match_the_wire_shape() {
 fn anchor_record_fixture_round_trips_exactly() {
     let text = include_str!("fixtures/m3/anchor_record.json").trim();
     let record: AnchorRecord = serde_json::from_str(text).unwrap();
-    assert_eq!(record.anchor_type, AnchorType::KeyEncryption);
+    assert_eq!(record.anchor_type, AnchorType::EmailBinding);
     assert_eq!(
         record.subject,
         Some(AnchorSubject::Email("alice@example.com".into()))
@@ -44,7 +44,7 @@ fn attested_anchor_fixture_matches_the_canonical_signing_input() {
     let attested: AttestedAnchor =
         serde_json::from_str(include_str!("fixtures/m3/attested_anchor.json")).unwrap();
     let input = format!(
-        "AnchorAttestation-v1\n{}\n{}\n{}",
+        "AnchorProof-v1\n{}\n{}\n{}",
         attested.proof.nonce, attested.proof.attested_at, attested.anchor_json
     );
     assert_eq!(

@@ -31,7 +31,7 @@ impl Respond for DynamicAttested {
             .expect("nonce query parameter");
         let attested_at = 1_700_000_000u64;
         let input = format!(
-            "AnchorAttestation-v1\n{nonce}\n{attested_at}\n{}",
+            "AnchorProof-v1\n{nonce}\n{attested_at}\n{}",
             self.anchor_json
         );
         let signature = hex::encode(did_sdk::keyvault_core::crypto::ed25519::sign_with_seed(
@@ -265,11 +265,11 @@ async fn subject_anchor_listing_uses_public_projection() {
     Mock::given(method("GET"))
         .and(path("/anchors"))
         .and(query_param("subject", "alice@example.com"))
-        .and(query_param("anchor_type", "KeyEncryption"))
+        .and(query_param("anchor_type", "EmailBinding"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
             {
                 "anchor_id": "0xabc",
-                "anchor_type": { "kind": "KeyEncryption" },
+                "anchor_type": { "kind": "EmailBinding" },
                 "issuer_did": "did:web:mail.example.com:issuer",
                 "payload_hash": "blake2b:deadbeef",
                 "revoked": false,
@@ -280,7 +280,7 @@ async fn subject_anchor_listing_uses_public_projection() {
             },
             {
                 "anchor_id": "0xdef",
-                "anchor_type": { "kind": "KeyEncryption" },
+                "anchor_type": { "kind": "EmailBinding" },
                 "issuer_did": "did:web:mail.example.com:issuer",
                 "payload_hash": "blake2b:cafe",
                 "revoked": false,
@@ -295,7 +295,7 @@ async fn subject_anchor_listing_uses_public_projection() {
 
     let sdk = build_centralized_chain_sdk(&config(&server, 0)).unwrap();
     let listed = sdk
-        .list_anchors_by_subject("alice@example.com", Some(AnchorType::KeyEncryption))
+        .list_anchors_by_subject("alice@example.com", Some(AnchorType::EmailBinding))
         .await
         .unwrap();
     assert_eq!(listed.len(), 1);
@@ -364,7 +364,7 @@ async fn attested_anchor_requires_trust_root_and_verifies_when_pinned() {
         "valid_until": 0
     })
     .to_string();
-    let input = format!("AnchorAttestation-v1\n{nonce}\n{attested_at}\n{anchor_json}");
+    let input = format!("AnchorProof-v1\n{nonce}\n{attested_at}\n{anchor_json}");
     let signature = hex::encode(sign_with_seed(&seed, input.as_bytes()));
     Mock::given(method("GET"))
         .and(path("/anchors/a1/attested"))

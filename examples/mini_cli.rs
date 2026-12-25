@@ -291,9 +291,17 @@ async fn open_fixture_host(host_home: &str) -> Result<(HostRuntime, HostContext)
     let home = std::path::PathBuf::from(host_home);
     std::fs::create_dir_all(&home)
         .map_err(|error| format!("create fixture Host home {}: {error}", home.display()))?;
-    let runtime = match HostRuntime::open_main(&home).await {
+    let mut config = chain_sdk::did_sdk::DidSdkConfig::default();
+    config.store_root = home.join("store");
+    config.store_scope = chain_sdk::did_sdk::StoreScope::for_host_home(&home)
+        .map_err(|error| error.to_string())?;
+    config.password_file = home.join("store.password");
+    let store = config.open_store().map_err(|error| error.to_string())?;
+    let runtime = match HostRuntime::open_main_with_store(&home, &store).await {
         Ok(runtime) => runtime,
-        Err(_) => HostRuntime::initialize_main(&home).await.map_err(|error| {
+        Err(_) => HostRuntime::initialize_main_with_store(&home, &store)
+            .await
+            .map_err(|error| {
             format!(
                 "open or initialize fixture Host at {}: {error}",
                 home.display()

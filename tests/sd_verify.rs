@@ -60,6 +60,7 @@ async fn issuer_sdk() -> (tempfile::TempDir, Arc<MockChainSdk>) {
     let did_public = match vault.public_key(&did_key).await.unwrap() {
         PublicKey::Ed25519(bytes) => bytes,
         PublicKey::Sr25519(_) => panic!("participant-did key must be ed25519"),
+        PublicKey::X25519(_) => panic!("participant-did key must be ed25519"),
     };
     drop(vault);
     let issuer_did = did_sdk::keyvault_core::crypto::encode_did_key(&did_public);
@@ -132,6 +133,7 @@ async fn holder() -> Holder {
     let public = match vault.public_key(&key).await.unwrap() {
         PublicKey::Ed25519(bytes) => bytes,
         PublicKey::Sr25519(_) => panic!("holder key must be ed25519"),
+        PublicKey::X25519(_) => panic!("holder key must be ed25519"),
     };
     let did = did_sdk::keyvault_core::crypto::encode_did_key(&public);
     Holder { vault, key, did }

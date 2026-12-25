@@ -40,7 +40,7 @@ fn fixture_state() -> MockState {
     let mut state = MockState::from_json_str(include_str!("fixtures/mock_state.json")).unwrap();
     state
         .registered_anchor_types
-        .insert(AnchorType::KeyEncryption);
+        .insert(AnchorType::EmailBinding);
     state
 }
 
@@ -56,7 +56,7 @@ async fn scoped_create_retains_host_evidence_fields() {
     };
     let host_proof = HostExecutionProof {
         profile: "host.execution-proof/v1".into(),
-        purpose: "anchor.key-encryption.issue".into(),
+        purpose: "anchor.email-binding.issue".into(),
         payload_hash: format!("blake2b:{}", "33".repeat(32)),
         host_id,
         host_did: issuer_host.host_did.clone(),
@@ -68,14 +68,14 @@ async fn scoped_create_retains_host_evidence_fields() {
     };
     let anchor_id = sdk
         .create_anchor_with_options(
-            AnchorType::KeyEncryption,
+            AnchorType::EmailBinding,
             "blake2b:hostev",
             0,
             AnchorCreateOptions {
                 subject: Some(AnchorSubject::Email("alice@example.com".into())),
                 public_payload: Some(json!({"enc_pub_b64": "AAAA"})),
                 service_id: Some("service:base".into()),
-                profile: Some("anchor.key-encryption/v1".into()),
+                profile: Some("anchor.email-binding/v2".into()),
                 issuer_host: Some(issuer_host.clone()),
                 issuer_host_proof: Some(host_proof.clone()),
                 subject_host: Some(format!("host_{}", "44".repeat(32))),
@@ -86,7 +86,7 @@ async fn scoped_create_retains_host_evidence_fields() {
         .unwrap();
 
     let record = sdk.get_anchor(&anchor_id).await.unwrap();
-    assert_eq!(record.profile.as_deref(), Some("anchor.key-encryption/v1"));
+    assert_eq!(record.profile.as_deref(), Some("anchor.email-binding/v2"));
     assert_eq!(record.issuer_host, Some(issuer_host));
     assert_eq!(record.issuer_host_proof, Some(host_proof));
     assert_eq!(
@@ -100,7 +100,7 @@ async fn scoped_create_persists_subject_and_public_payload() {
     let sdk = build_mock_chain_sdk_with_state(&issuer_config(), fixture_state()).unwrap();
     let anchor_id = sdk
         .create_anchor_with_options(
-            AnchorType::KeyEncryption,
+            AnchorType::EmailBinding,
             "blake2b:abc",
             0,
             AnchorCreateOptions {
@@ -118,7 +118,7 @@ async fn scoped_create_persists_subject_and_public_payload() {
         .unwrap();
 
     let record = sdk.get_anchor(&anchor_id).await.unwrap();
-    assert_eq!(record.anchor_type, AnchorType::KeyEncryption);
+    assert_eq!(record.anchor_type, AnchorType::EmailBinding);
     assert_eq!(
         record.subject,
         Some(AnchorSubject::Email("alice@example.com".into()))
@@ -176,7 +176,7 @@ async fn subject_listing_is_filtered_to_active_subject_matches() {
     let sdk = build_mock_chain_sdk_with_state(&issuer_config(), fixture_state()).unwrap();
     let alice = sdk
         .create_anchor_with_options(
-            AnchorType::KeyEncryption,
+            AnchorType::EmailBinding,
             "blake2b:alice",
             0,
             AnchorCreateOptions {
@@ -193,7 +193,7 @@ async fn subject_listing_is_filtered_to_active_subject_matches() {
         .await
         .unwrap();
     sdk.create_anchor_with_options(
-        AnchorType::KeyEncryption,
+        AnchorType::EmailBinding,
         "blake2b:bob",
         0,
         AnchorCreateOptions {
@@ -205,7 +205,7 @@ async fn subject_listing_is_filtered_to_active_subject_matches() {
     .unwrap();
 
     let listed = sdk
-        .list_anchors_by_subject("ALICE@EXAMPLE.COM", Some(AnchorType::KeyEncryption))
+        .list_anchors_by_subject("ALICE@EXAMPLE.COM", Some(AnchorType::EmailBinding))
         .await
         .unwrap();
     assert_eq!(listed.len(), 1);

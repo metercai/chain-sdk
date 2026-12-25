@@ -19,7 +19,7 @@ pub const ATTESTATION_MAX_CLOCK_SKEW_SECS: u64 = 300;
 /// Verify a chain-owner attestation against a pinned signer and the caller's request context.
 ///
 /// This is a thin adapter over the shared did-sdk verification implementation. Checks version,
-/// nonce binding, signer pin, anchor id, exact `anchor_json`, and the `AnchorAttestation-v1`
+/// nonce binding, signer pin, anchor id, exact `anchor_json`, and the `AnchorProof-v1`
 /// Ed25519 signature. Returns the parsed anchor record.
 pub fn verify_attested_anchor(
     attested: &AttestedAnchor,

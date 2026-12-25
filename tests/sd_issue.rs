@@ -125,6 +125,7 @@ async fn issuer_sdk_with_handler(install_handler: bool) -> (tempfile::TempDir, A
     let did_public = match vault.public_key(&did_key).await.unwrap() {
         PublicKey::Ed25519(bytes) => bytes,
         PublicKey::Sr25519(_) => panic!("participant-did key must be ed25519"),
+        PublicKey::X25519(_) => panic!("participant-did key must be ed25519"),
     };
     drop(vault);
     let issuer_did = did_sdk::keyvault_core::crypto::encode_did_key(&did_public);

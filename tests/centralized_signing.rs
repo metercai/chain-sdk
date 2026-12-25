@@ -82,6 +82,7 @@ async fn issuer_fixture(server: &MockServer, ttl_secs: u64) -> IssuerFixture {
     let chain_public = match vault.public_key(&chain_key).await.unwrap() {
         PublicKey::Sr25519(bytes) => bytes,
         PublicKey::Ed25519(_) => panic!("chain-account key must be sr25519"),
+        PublicKey::X25519(_) => panic!("chain-account key must be sr25519"),
     };
     drop(vault);
 

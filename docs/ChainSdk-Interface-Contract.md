@@ -527,7 +527,7 @@ the single implementation. It verifies:
 - `proof.nonce` equals the caller's expected nonce;
 - `proof.signer` equals the pinned `trust_root`;
 - `anchor_json` parses as `AnchorRecord` and its `anchor_id` equals the requested id;
-- Ed25519 proof over `AnchorAttestation-v1\n{nonce}\n{attested_at}\n{anchor_json}` with the pinned `did:key` public key and the hex-encoded signature.
+- Ed25519 proof over `AnchorProof-v1\n{nonce}\n{attested_at}\n{anchor_json}` with the pinned `did:key` public key and the hex-encoded signature.
 
 Failures are `AttestationInvalid` at this service-side adapter. The trust root is a `did:key`
 configured as `attestation_trust_root`; when present it must decode as a did:key, and rotation
