@@ -1,22 +1,25 @@
 //! `chain-sdk` 最小命令行工具。
 //!
 //! ```text
-//! mini_cli init-keys <service_id>     # 为稳定 ServiceID 生成 ServiceDID/IssuerDID 等密钥并打印 KeyId
+//! mini_cli init-keys <service_id>     # 为稳定 did:web ServiceID 生成 service / issuer 密钥并打印 KeyId
 //! mini_cli health                     # health_check
 //! mini_cli get-anchor <anchor_id>     # 查询锚定
 //! mini_cli create-anchor <type> <payload_hash> [valid_until]
-//! mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>
 //! mini_cli register-service <endpoint> <service_id> <operator_key_id> [service_kind]
-//! mini_cli register-service-dids <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>
+//! mini_cli register-service-role-binding <endpoint> <service_id> <verification_method> <role> <scope|-> <operator_key_id> <host_home>
+//! mini_cli register-service-role-binding-remote <chain_owner> <service_id> <verification_method> <role> <scope|-> <operator_key_id> <admin_token>
 //! mini_cli enroll-gateway-host <service_id> <host_home> <authority_did>
-//! mini_cli register-service-dids-remote <chain_owner> <service_id> <issuer_did> <operator_key_id> <admin_token>
 //! ```
+//!
+//! ServiceID is a stable `did:web` DID. Publish the verification method in its DID document
+//! (`authentication` for `service`, `assertionMethod` for `issuer`) before registering the role
+//! binding with chain-owner. `init-keys` only generates KeyVault keys; it keeps no local
+//! ServiceDID/IssuerDID active or history state.
 //!
 //! `enroll-gateway-host` resolves the Gateway chain-sdk actor from `CHAIN_SDK_CONFIG_FILE`
 //! (centralized issuer config for the Gateway participant). With chain-owner
 //! `[host_bindings].enabled`, use register-service -> enroll-gateway-host ->
-//! register-service-dids; `bootstrap-service` remains the combined path for host-bindings-
-//! disabled fixtures.
+//! register-service-role-binding.
 //!
 //! 配置解析顺序见 `docs/ChainSdk-Interface-Contract.md` §8；可用
 //! `CHAIN_SDK_HOME` / `CHAIN_SDK_CONFIG_FILE` / 环境变量覆盖。
@@ -26,8 +29,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use chain_sdk::config::{ChainSdkConfig, ConfigOverrides, build_key_vault, resolve_config};
-use chain_sdk::did_sdk::FileSelfIdentityStateStore;
+use chain_sdk::config::{ConfigOverrides, build_key_vault, resolve_config};
 use chain_sdk::did_sdk::host::{
     HostBindingAuthorityVerifier, HostBindingError, HostBindingState, HostContext, HostRuntime,
     accept_principal_host_binding,
@@ -37,12 +39,9 @@ use chain_sdk::did_sdk::provider::{
     issue_service_identity_binding,
 };
 use chain_sdk::did_sdk::{ProviderAuthorityProof, SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME};
-use chain_sdk::{
-    AnchorType, LocalServiceIdentity, PrincipalHostBinding, ServiceDidRole, build_chain_sdk,
-};
+use chain_sdk::{AnchorType, PrincipalHostBinding, ServiceRole, build_chain_sdk};
+use did_sdk::DidSdkError;
 use did_sdk::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
-use did_sdk::{DidSdkError, SelfIdentity};
-use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 
 #[tokio::main]
@@ -66,31 +65,6 @@ async fn run() -> Result<(), String> {
                 .ok_or_else(|| "usage: mini_cli init-keys <service_id>".to_string())?;
             init_keys(&service_id).await
         }
-        "bootstrap-service" => {
-            let endpoint = args.next().ok_or_else(|| {
-                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
-            })?;
-            let service_id = args.next().ok_or_else(|| {
-                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
-            })?;
-            let issuer_did = args.next().ok_or_else(|| {
-                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
-            })?;
-            let operator_key = args.next().ok_or_else(|| {
-                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
-            })?;
-            let host_home = args.next().ok_or_else(|| {
-                "usage: mini_cli bootstrap-service <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
-            })?;
-            bootstrap_service(
-                &endpoint,
-                &service_id,
-                &issuer_did,
-                &operator_key,
-                &host_home,
-            )
-            .await
-        }
         "register-service" => {
             let endpoint = args.next().ok_or_else(|| {
                 "usage: mini_cli register-service <endpoint> <service_id> <operator_key_id> [service_kind]"
@@ -107,51 +81,67 @@ async fn run() -> Result<(), String> {
             let service_kind = args.next().unwrap_or_else(|| "base_gateway".to_string());
             register_service_command(&endpoint, &service_id, &operator_key, &service_kind).await
         }
-        "register-service-dids" => {
+        "register-service-role-binding" => {
             let endpoint = args.next().ok_or_else(|| {
-                "usage: mini_cli register-service-dids <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
+                "usage: mini_cli register-service-role-binding <endpoint> <service_id> <verification_method> <role> <scope|-> <operator_key_id> <host_home>".to_string()
             })?;
             let service_id = args.next().ok_or_else(|| {
-                "usage: mini_cli register-service-dids <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
+                "usage: mini_cli register-service-role-binding <endpoint> <service_id> <verification_method> <role> <scope|-> <operator_key_id> <host_home>".to_string()
             })?;
-            let issuer_did = args.next().ok_or_else(|| {
-                "usage: mini_cli register-service-dids <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
+            let verification_method = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service-role-binding <endpoint> <service_id> <verification_method> <role> <scope|-> <operator_key_id> <host_home>".to_string()
+            })?;
+            let role = parse_service_role(&args.next().ok_or_else(|| {
+                "usage: mini_cli register-service-role-binding <endpoint> <service_id> <verification_method> <role> <scope|-> <operator_key_id> <host_home>".to_string()
+            })?)?;
+            let scope = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service-role-binding <endpoint> <service_id> <verification_method> <role> <scope|-> <operator_key_id> <host_home>".to_string()
             })?;
             let operator_key = args.next().ok_or_else(|| {
-                "usage: mini_cli register-service-dids <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
+                "usage: mini_cli register-service-role-binding <endpoint> <service_id> <verification_method> <role> <scope|-> <operator_key_id> <host_home>".to_string()
             })?;
             let host_home = args.next().ok_or_else(|| {
-                "usage: mini_cli register-service-dids <endpoint> <service_id> <issuer_did> <operator_key_id> <host_home>".to_string()
+                "usage: mini_cli register-service-role-binding <endpoint> <service_id> <verification_method> <role> <scope|-> <operator_key_id> <host_home>".to_string()
             })?;
-            register_service_dids_command(
+            register_service_role_binding_command(
                 &endpoint,
                 &service_id,
-                &issuer_did,
+                &verification_method,
+                role,
+                parse_scope(&scope),
                 &operator_key,
                 &host_home,
             )
             .await
         }
-        "register-service-dids-remote" => {
+        "register-service-role-binding-remote" => {
             let chain_owner = args.next().ok_or_else(|| {
-                "usage: mini_cli register-service-dids-remote <chain_owner> <service_id> <issuer_did> <operator_key_id> <admin_token>".to_string()
+                "usage: mini_cli register-service-role-binding-remote <chain_owner> <service_id> <verification_method> <role> <scope|-> <operator_key_id> <admin_token>".to_string()
             })?;
             let service_id = args.next().ok_or_else(|| {
-                "usage: mini_cli register-service-dids-remote <chain_owner> <service_id> <issuer_did> <operator_key_id> <admin_token>".to_string()
+                "usage: mini_cli register-service-role-binding-remote <chain_owner> <service_id> <verification_method> <role> <scope|-> <operator_key_id> <admin_token>".to_string()
             })?;
-            let issuer_did = args.next().ok_or_else(|| {
-                "usage: mini_cli register-service-dids-remote <chain_owner> <service_id> <issuer_did> <operator_key_id> <admin_token>".to_string()
+            let verification_method = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service-role-binding-remote <chain_owner> <service_id> <verification_method> <role> <scope|-> <operator_key_id> <admin_token>".to_string()
+            })?;
+            let role = parse_service_role(&args.next().ok_or_else(|| {
+                "usage: mini_cli register-service-role-binding-remote <chain_owner> <service_id> <verification_method> <role> <scope|-> <operator_key_id> <admin_token>".to_string()
+            })?)?;
+            let scope = args.next().ok_or_else(|| {
+                "usage: mini_cli register-service-role-binding-remote <chain_owner> <service_id> <verification_method> <role> <scope|-> <operator_key_id> <admin_token>".to_string()
             })?;
             let operator_key = args.next().ok_or_else(|| {
-                "usage: mini_cli register-service-dids-remote <chain_owner> <service_id> <issuer_did> <operator_key_id> <admin_token>".to_string()
+                "usage: mini_cli register-service-role-binding-remote <chain_owner> <service_id> <verification_method> <role> <scope|-> <operator_key_id> <admin_token>".to_string()
             })?;
             let admin_token = args.next().ok_or_else(|| {
-                "usage: mini_cli register-service-dids-remote <chain_owner> <service_id> <issuer_did> <operator_key_id> <admin_token>".to_string()
+                "usage: mini_cli register-service-role-binding-remote <chain_owner> <service_id> <verification_method> <role> <scope|-> <operator_key_id> <admin_token>".to_string()
             })?;
-            register_service_dids_remote_command(
+            register_service_role_binding_remote_command(
                 &chain_owner,
                 &service_id,
-                &issuer_did,
+                &verification_method,
+                role,
+                parse_scope(&scope),
                 &operator_key,
                 &admin_token,
             )
@@ -214,8 +204,7 @@ async fn run() -> Result<(), String> {
         }
         "help" | "--help" | "-h" => {
             println!(
-                "mini_cli <init-keys|health|get-anchor|create-anchor|bootstrap-service>\n\
-                 mini_cli <register-service|register-service-dids|enroll-gateway-host>\n\
+                "mini_cli <init-keys|health|get-anchor|create-anchor|register-service|register-service-role-binding|register-service-role-binding-remote|enroll-gateway-host>\n\
                  env: CHAIN_SDK_HOME, CHAIN_SDK_CONFIG_FILE, CHAIN_SDK_MODE, CHAIN_SDK_ROLE, ..."
             );
             Ok(())
@@ -229,33 +218,8 @@ fn sdk() -> Result<std::sync::Arc<dyn chain_sdk::ChainSdk>, String> {
     build_chain_sdk(&config).map_err(|error| error.to_string())
 }
 
-fn identity_state_path(config: &ChainSdkConfig, namespace: &str) -> std::path::PathBuf {
-    let base = config
-        .key_vault
-        .path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
-    base.join(format!("{namespace}.self-identity.json"))
-}
-
-async fn open_local_identity(
-    config: &ChainSdkConfig,
-    vault: Arc<dyn KeyVault>,
-) -> Result<LocalServiceIdentity, String> {
-    LocalServiceIdentity::open(
-        vault,
-        Arc::new(FileSelfIdentityStateStore::new(identity_state_path(
-            config, "service",
-        ))),
-        Arc::new(FileSelfIdentityStateStore::new(identity_state_path(
-            config, "issuer",
-        ))),
-    )
-    .await
-    .map_err(|error| error.to_string())
-}
-
 async fn init_keys(service_id: &str) -> Result<(), String> {
+    chain_sdk::validate_service_id(service_id).map_err(|error| error.to_string())?;
     let config = resolve_config(ConfigOverrides {
         role: Some("issuer".into()),
         ..Default::default()
@@ -266,7 +230,6 @@ async fn init_keys(service_id: &str) -> Result<(), String> {
         return Err("init-keys requires key_vault.scheme = \"file-keystore\"".into());
     }
     let vault = build_key_vault(&config).map_err(|error| error.to_string())?;
-    let identity_manager = open_local_identity(&config, vault.clone()).await?;
     let chain_key = vault
         .generate(KeyNamespace::ChainAccount, KeyAlgorithm::Sr25519)
         .await
@@ -275,30 +238,22 @@ async fn init_keys(service_id: &str) -> Result<(), String> {
         .generate(KeyNamespace::ParticipantDid, KeyAlgorithm::Ed25519)
         .await
         .map_err(|error| error.to_string())?;
-    let service = identity_manager
-        .generate_service_did(service_id, Some("m3-gateway-service"))
+    let service_key = vault
+        .generate(KeyNamespace::ServiceDid, KeyAlgorithm::Ed25519)
         .await
         .map_err(|error| error.to_string())?;
-    let issuer = identity_manager
-        .generate_issuer_did(service_id, Some("m3-gateway-issuer"))
+    let issuer_key = vault
+        .generate(KeyNamespace::IssuerDid, KeyAlgorithm::Ed25519)
         .await
         .map_err(|error| error.to_string())?;
 
-    tracing::info!(
-        path = %config.key_vault.path.display(),
-        "generated service keys (update your config with the KeyIds below)"
-    );
     println!("[chain_sdk.key_vault.keys]");
     println!("operator = \"{}\"", chain_key.0);
     println!("participant_did = \"{}\"", did_key.0);
-    println!("service_did = \"{}\"", service.key_id.0);
-    println!("service_identity_did = \"{}\"", service.active_did);
-    println!("issuer_did_key = \"{}\"", issuer.key_id.0);
-    println!("issuer_did = \"{}\"", issuer.active_did);
-    let _ = config
-        .resolved_password
-        .as_ref()
-        .map(ExposeSecret::expose_secret);
+    println!("service_did_key = \"{}\"", service_key.0);
+    println!("issuer_did_key = \"{}\"", issuer_key.0);
+    println!("service_verification_method = \"{service_id}#service\"");
+    println!("issuer_verification_method = \"{service_id}#issuer\"");
     Ok(())
 }
 
@@ -336,15 +291,14 @@ async fn open_fixture_host(host_home: &str) -> Result<(HostRuntime, HostContext)
     let home = std::path::PathBuf::from(host_home);
     std::fs::create_dir_all(&home)
         .map_err(|error| format!("create fixture Host home {}: {error}", home.display()))?;
-    let state = home.join(".aimail-host").join("host-state.json");
-    let runtime = if state.exists() {
-        HostRuntime::open_main(&home)
-            .await
-            .map_err(|error| format!("open fixture Host at {}: {error}", home.display()))?
-    } else {
-        HostRuntime::initialize_main(&home)
-            .await
-            .map_err(|error| format!("initialize fixture Host at {}: {error}", home.display()))?
+    let runtime = match HostRuntime::open_main(&home).await {
+        Ok(runtime) => runtime,
+        Err(_) => HostRuntime::initialize_main(&home).await.map_err(|error| {
+            format!(
+                "open or initialize fixture Host at {}: {error}",
+                home.display()
+            )
+        })?,
     };
     let context = runtime.context();
     Ok((runtime, context))
@@ -352,7 +306,15 @@ async fn open_fixture_host(host_home: &str) -> Result<(HostRuntime, HostContext)
 
 async fn operator_context(
     operator_key_id: &str,
-) -> Result<(ChainSdkConfig, Arc<dyn KeyVault>, String, KeyId), String> {
+) -> Result<
+    (
+        chain_sdk::config::ChainSdkConfig,
+        Arc<dyn KeyVault>,
+        String,
+        KeyId,
+    ),
+    String,
+> {
     let config = resolve_config(ConfigOverrides {
         role: Some("issuer".into()),
         ..Default::default()
@@ -367,45 +329,24 @@ async fn operator_context(
     Ok((config, vault, operator, operator_key))
 }
 
-async fn open_service_identity(
-    config: &ChainSdkConfig,
-    vault: Arc<dyn KeyVault>,
-    service_id: &str,
-) -> Result<SelfIdentity, String> {
-    let manager = open_local_identity(config, vault.clone()).await?;
-    if manager
-        .list_service_dids()
-        .await
-        .map_err(|error| error.to_string())?
-        .is_empty()
-    {
-        let keys = vault
-            .list_keys(Some(KeyNamespace::ServiceDid))
-            .await
-            .map_err(|error| error.to_string())?;
-        match keys.as_slice() {
-            [key] => {
-                manager
-                    .adopt_service_did_key(service_id, key, Some("mini-cli-service"))
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
-            [] => return Err("no service-did key in the vault; run init-keys first".to_string()),
-            _ => {
-                return Err(
-                    "multiple service-did keys exist without managed state; configure an explicit key"
-                        .to_string(),
-                );
-            }
-        }
-    }
-    manager
-        .list_service_dids()
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|identity| identity.state == chain_sdk::did_sdk::SelfIdentityState::Active)
-        .ok_or_else(|| "no service-did key in the vault; run init-keys first".to_string())
+fn parse_service_role(value: &str) -> Result<ServiceRole, String> {
+    ServiceRole::parse(value).ok_or_else(|| "role must be service or issuer".to_string())
+}
+
+fn parse_scope(value: &str) -> Option<&str> {
+    if value == "-" { None } else { Some(value) }
+}
+
+fn unique_binding_id(role: ServiceRole) -> Result<String, String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "sib-{}-{}-{}",
+        role.as_str(),
+        now.as_secs(),
+        now.as_nanos()
+    ))
 }
 
 async fn register_service_record(
@@ -432,12 +373,13 @@ async fn register_service_record(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn register_service_dids_impl(
+async fn register_service_role_binding_impl(
     client: &reqwest::Client,
     endpoint: &str,
     service_id: &str,
-    issuer_did: &str,
-    service: &SelfIdentity,
+    verification_method: &str,
+    role: ServiceRole,
+    scope: Option<&str>,
     operator: &str,
     operator_key: &KeyId,
     vault: &Arc<dyn KeyVault>,
@@ -448,72 +390,53 @@ async fn register_service_dids_impl(
         operator_key: operator_key.clone(),
         vault: vault.clone(),
     };
-    for (did, role, binding_target, roles) in [
-        (
-            issuer_did.to_string(),
-            ServiceDidRole::Issuer,
-            "issuer_did",
-            vec!["issuer".to_string()],
-        ),
-        (
-            service.active_did.clone(),
-            ServiceDidRole::Service,
-            "service_did",
-            vec!["service".to_string()],
-        ),
-    ] {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| error.to_string())?
-            .as_secs();
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| error.to_string())?
-            .as_nanos();
-        let claims = ServiceIdentityBindingClaims {
-            binding_id: format!("m3-{binding_target}-{now}-{nonce}"),
-            service_id: service_id.to_string(),
-            subject_did: did.clone(),
-            binding_target: binding_target.to_string(),
-            roles,
-            scope_kind: "system".into(),
-            scope_id: service_id.to_string(),
-            authority_kind: "chain_account".into(),
-            authority: operator.to_string(),
-            issued_at: now,
-            valid_from: now.max(1),
-            valid_until: None,
-            epoch: 1,
-            issuer_host: host_context.host_ref(),
-        };
-        let credential = issue_service_identity_binding(host_context, &authority, claims)
-            .await
-            .map_err(|error| error.to_string())?;
-        let path = format!("/services/{service_id}/dids");
-        signed_post(
-            client,
-            endpoint,
-            "register_service_did",
-            &path,
-            &json!({"did": did, "role": role, "credential": credential}),
-            operator,
-            operator_key,
-            vault,
-        )
-        .await?;
-    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs();
+    let claims = ServiceIdentityBindingClaims {
+        binding_id: unique_binding_id(role)?,
+        service_id: service_id.to_string(),
+        verification_method: verification_method.to_string(),
+        role: role.as_str().to_string(),
+        scope: scope.map(str::to_string),
+        authority_kind: "chain_account".into(),
+        authority: operator.to_string(),
+        issued_at: now,
+        valid_from: now.max(1),
+        valid_until: None,
+        epoch: 1,
+        issuer_host: host_context.host_ref(),
+    };
+    let credential = issue_service_identity_binding(host_context, &authority, claims)
+        .await
+        .map_err(|error| error.to_string())?;
+    let path = format!("/services/{service_id}/role-bindings");
+    signed_post(
+        client,
+        endpoint,
+        "register_service_role_binding",
+        &path,
+        &json!({"credential": credential}),
+        operator,
+        operator_key,
+        vault,
+    )
+    .await?;
     Ok(())
 }
 
-async fn register_service_dids_remote_command(
+#[allow(clippy::too_many_arguments)]
+async fn register_service_role_binding_remote_command(
     chain_owner: &str,
     service_id: &str,
-    issuer_did: &str,
+    verification_method: &str,
+    role: ServiceRole,
+    scope: Option<&str>,
     operator_key_id: &str,
     admin_token: &str,
 ) -> Result<(), String> {
-    let (config, vault, operator, operator_key) = operator_context(operator_key_id).await?;
-    let service = open_service_identity(&config, vault.clone(), service_id).await?;
+    let (_config, vault, operator, operator_key) = operator_context(operator_key_id).await?;
     let client = reqwest::Client::new();
     let host_ref_value: Value = client
         .get(format!("{chain_owner}/host-authority"))
@@ -535,76 +458,49 @@ async fn register_service_dids_remote_command(
         operator_key: operator_key.clone(),
         vault: vault.clone(),
     };
-    for (did, role, binding_target, roles) in [
-        (
-            issuer_did.to_string(),
-            ServiceDidRole::Issuer,
-            "issuer_did",
-            vec!["issuer".to_string()],
-        ),
-        (
-            service.active_did.clone(),
-            ServiceDidRole::Service,
-            "service_did",
-            vec!["service".to_string()],
-        ),
-    ] {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| error.to_string())?
-            .as_secs();
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| error.to_string())?
-            .as_nanos();
-        let claims = ServiceIdentityBindingClaims {
-            binding_id: format!("m3-{binding_target}-{now}-{nonce}"),
-            service_id: service_id.to_string(),
-            subject_did: did.clone(),
-            binding_target: binding_target.to_string(),
-            roles,
-            scope_kind: "system".into(),
-            scope_id: service_id.to_string(),
-            authority_kind: "chain_account".into(),
-            authority: operator.to_string(),
-            issued_at: now,
-            valid_from: now.max(1),
-            valid_until: None,
-            epoch: 1,
-            issuer_host: host_ref.clone(),
-        };
-        let input = claims.signing_input().map_err(|error| error.to_string())?;
-        let signature = authority
-            .sign_service_identity_binding_claims(&input)
-            .await
-            .map_err(|error| error.to_string())?;
-        let authority_proof = ProviderAuthorityProof {
-            scheme: SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME.into(),
-            data: json!({
-                "signer": authority.authority(),
-                "signature": hex::encode(signature),
-            }),
-        };
-        let response = client
-            .post(format!("{chain_owner}/platform/service-dids"))
-            .bearer_auth(admin_token)
-            .json(&json!({
-                "service_id": service_id,
-                "did": did,
-                "role": role,
-                "claims": claims,
-                "authority_proof": authority_proof,
-            }))
-            .send()
-            .await
-            .map_err(|error| error.to_string())?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "chain-owner SIB bootstrap returned {}: {}",
-                response.status(),
-                response.text().await.unwrap_or_default()
-            ));
-        }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs();
+    let claims = ServiceIdentityBindingClaims {
+        binding_id: unique_binding_id(role)?,
+        service_id: service_id.to_string(),
+        verification_method: verification_method.to_string(),
+        role: role.as_str().to_string(),
+        scope: scope.map(str::to_string),
+        authority_kind: "chain_account".into(),
+        authority: operator.to_string(),
+        issued_at: now,
+        valid_from: now.max(1),
+        valid_until: None,
+        epoch: 1,
+        issuer_host: host_ref,
+    };
+    let input = claims.signing_input().map_err(|error| error.to_string())?;
+    let signature = authority
+        .sign_service_identity_binding_claims(&input)
+        .await
+        .map_err(|error| error.to_string())?;
+    let authority_proof = ProviderAuthorityProof {
+        scheme: SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME.into(),
+        data: json!({
+            "signer": authority.authority(),
+            "signature": hex::encode(signature),
+        }),
+    };
+    let response = client
+        .post(format!("{chain_owner}/platform/service-role-bindings"))
+        .bearer_auth(admin_token)
+        .json(&json!({"claims": claims, "authority_proof": authority_proof}))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "chain-owner service role binding bootstrap returned {}: {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        ));
     }
     Ok(())
 }
@@ -629,58 +525,26 @@ async fn register_service_command(
     .await
 }
 
-async fn register_service_dids_command(
+#[allow(clippy::too_many_arguments)]
+async fn register_service_role_binding_command(
     endpoint: &str,
     service_id: &str,
-    issuer_did: &str,
+    verification_method: &str,
+    role: ServiceRole,
+    scope: Option<&str>,
     operator_key_id: &str,
     host_home: &str,
 ) -> Result<(), String> {
-    let (config, vault, operator, operator_key) = operator_context(operator_key_id).await?;
-    let service = open_service_identity(&config, vault.clone(), service_id).await?;
+    let (_config, vault, operator, operator_key) = operator_context(operator_key_id).await?;
     let (_host_runtime, host_context) = open_fixture_host(host_home).await?;
     let client = reqwest::Client::new();
-    register_service_dids_impl(
+    register_service_role_binding_impl(
         &client,
         endpoint,
         service_id,
-        issuer_did,
-        &service,
-        &operator,
-        &operator_key,
-        &vault,
-        &host_context,
-    )
-    .await
-}
-
-async fn bootstrap_service(
-    endpoint: &str,
-    service_id: &str,
-    issuer_did: &str,
-    operator_key_id: &str,
-    host_home: &str,
-) -> Result<(), String> {
-    let (config, vault, operator, operator_key) = operator_context(operator_key_id).await?;
-    let service = open_service_identity(&config, vault.clone(), service_id).await?;
-    let (_host_runtime, host_context) = open_fixture_host(host_home).await?;
-    let client = reqwest::Client::new();
-    register_service_record(
-        &client,
-        endpoint,
-        service_id,
-        "base_gateway",
-        &operator,
-        &operator_key,
-        &vault,
-    )
-    .await?;
-    register_service_dids_impl(
-        &client,
-        endpoint,
-        service_id,
-        issuer_did,
-        &service,
+        verification_method,
+        role,
+        scope,
         &operator,
         &operator_key,
         &vault,

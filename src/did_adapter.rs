@@ -142,6 +142,24 @@ impl ChainDidWebResolver {
         self.fetch(did).await.map_err(map_did_err)
     }
 
+    /// Resolve a `did:web` document into the chain-sdk DTO, validating the document id.
+    ///
+    /// The returned document carries `authentication` / `assertionMethod` relationships so
+    /// callers can enforce the relationship required by a ServiceID role.
+    pub async fn resolve_chain_document(
+        &self,
+        service_id: &str,
+    ) -> Result<DidDocument, ChainSdkError> {
+        let document = self.resolve_document(service_id).await?;
+        if document.id != service_id {
+            return Err(ChainSdkError::InvalidArgument(format!(
+                "did:web document id {} does not match requested {service_id}",
+                document.id
+            )));
+        }
+        Ok(convert_document(document))
+    }
+
     async fn fetch(&self, did: &str) -> Result<did_sdk::DidDocument, DidSdkError> {
         if self.cache_ttl > Duration::ZERO {
             let cache = self
@@ -228,6 +246,16 @@ impl DidResolver for ChainDidWebResolver {
     }
 }
 
+#[async_trait]
+impl crate::service_identity::ServiceDidWebResolver for ChainDidWebResolver {
+    async fn resolve_service_document(
+        &self,
+        service_id: &str,
+    ) -> Result<DidDocument, ChainSdkError> {
+        self.resolve_chain_document(service_id).await
+    }
+}
+
 /// Adapter around the single did-sdk base.
 pub(crate) struct DidSdkAdapter {
     sdk: Arc<DidSdk>,
@@ -239,7 +267,8 @@ impl DidSdkAdapter {
     pub(crate) fn build(config: &ChainSdkConfig) -> Result<Self, ChainSdkError> {
         let resolver = Arc::new(ChainDidWebResolver::new()?);
         let base_config = DidSdkConfig {
-            vc_storage_path: config.did.vc_storage_path.clone(),
+            store_root: config.did.vc_storage_path.clone(),
+            store_scope: did_sdk::StoreScope::default_client(),
             resolved_password: config.resolved_password.clone(),
             ..Default::default()
         };
@@ -460,6 +489,8 @@ fn convert_document(document: did_sdk::DidDocument) -> DidDocument {
                     .unwrap_or_default(),
             })
             .collect(),
+        authentication: document.authentication,
+        assertion_method: document.assertion_method,
     }
 }
 
@@ -468,6 +499,34 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn convert_document_preserves_verification_relationships() {
+        let document = did_sdk::DidDocument {
+            id: "did:web:gateway.example.com".into(),
+            also_known_as: vec![],
+            verification_method: vec![did_sdk::VerificationMethod {
+                id: "did:web:gateway.example.com#service".into(),
+                type_: "Ed25519VerificationKey2020".into(),
+                controller: "did:web:gateway.example.com".into(),
+                public_key_multibase: None,
+                public_key_jwk: None,
+            }],
+            authentication: vec!["did:web:gateway.example.com#service".into()],
+            assertion_method: vec!["did:web:gateway.example.com#issuer-mail".into()],
+            service: vec![],
+        };
+        let converted = convert_document(document);
+        assert_eq!(
+            converted.authentication,
+            vec!["did:web:gateway.example.com#service".to_string()]
+        );
+        assert_eq!(
+            converted.assertion_method,
+            vec!["did:web:gateway.example.com#issuer-mail".to_string()]
+        );
+        assert_eq!(converted.verification_methods.len(), 1);
+    }
 
     #[test]
     fn private_ip_predicate_covers_mapped_and_special_ranges() {

@@ -1,21 +1,23 @@
-//! Service identity runtime, credential verification, and anchor service_id tests.
+//! Service identity (`did:web` ServiceID) model, verification, and stateless signer tests.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use chain_sdk::{
-    AttestedService, ChainSdkError, LocalServiceIdentity, SelfIdentityBinding,
-    ServiceBindingVerification, ServiceDidBinding, ServiceDidRole, ServiceDidState,
-    ServiceIdentity, ServiceIdentityManager, ServiceIdentityRegistry, ServiceIdentityState,
-    ServiceKind,
+    AttestedService, ChainSdkError, DidDocument, ServiceBindingVerification, ServiceDidWebResolver,
+    ServiceIdentity, ServiceIdentityRegistry, ServiceIdentityState, ServiceKind, ServiceRole,
+    ServiceRoleBinding, ServiceRoleBindingState, ServiceSigner, VerificationMethod,
+    validate_service_id, validate_service_role_scope, validate_verification_method,
+    verify_service_did_web_method, verify_service_role_binding, verify_service_role_signature,
 };
-use did_sdk::keyvault_core::crypto::account_id_to_ss58;
-use did_sdk::keyvault_core::{KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore};
-use did_sdk::{
-    FileSelfIdentityStateStore, MemorySelfIdentityStateStore, SelfIdentityBindingProvider,
-    SelfIdentityManager,
+use did_sdk::keyvault_core::crypto::encode_did_key;
+use did_sdk::keyvault_core::{
+    KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
 };
+
+const SERVICE_ID: &str = "did:web:gateway.example.com";
+const ISSUER_MAIL: &str = "did:web:gateway.example.com#issuer-mail";
+const ISSUER_MAIL_2: &str = "did:web:gateway.example.com#issuer-mail-2";
+const SERVICE_METHOD: &str = "did:web:gateway.example.com#service";
 
 struct TestRegistry {
     identity: ServiceIdentity,
@@ -61,349 +63,512 @@ impl ServiceIdentityRegistry for TestRegistry {
     }
 }
 
-async fn did_manager(namespace: KeyNamespace) -> Arc<SelfIdentityManager> {
-    Arc::new(
-        SelfIdentityManager::open(
-            Arc::new(MemoryKeystore::new()),
-            namespace,
-            None,
-            Arc::new(MemorySelfIdentityStateStore::new()),
-        )
-        .await
-        .unwrap(),
-    )
+struct TestResolver {
+    document: DidDocument,
 }
 
-fn identity(service_id: &str) -> ServiceIdentity {
+#[async_trait]
+impl ServiceDidWebResolver for TestResolver {
+    async fn resolve_service_document(
+        &self,
+        service_id: &str,
+    ) -> Result<DidDocument, ChainSdkError> {
+        if service_id == self.document.id {
+            Ok(self.document.clone())
+        } else {
+            Err(ChainSdkError::ServiceIdentityNotFound(service_id.into()))
+        }
+    }
+}
+
+fn binding(
+    verification_method: &str,
+    role: ServiceRole,
+    scope: Option<&str>,
+    state: ServiceRoleBindingState,
+    valid_until: Option<u64>,
+) -> ServiceRoleBinding {
+    ServiceRoleBinding {
+        verification_method: verification_method.to_string(),
+        role,
+        scope: scope.map(str::to_string),
+        state,
+        authority: "authority".into(),
+        epoch: 1,
+        valid_from: 0,
+        valid_until,
+    }
+}
+
+fn identity(bindings: Vec<ServiceRoleBinding>) -> ServiceIdentity {
     ServiceIdentity {
-        service_id: service_id.to_string(),
+        service_id: SERVICE_ID.into(),
         service_kind: ServiceKind::BaseGateway,
-        service_dids: vec![ServiceDidBinding {
-            service_id: service_id.to_string(),
-            did: "did:key:service".into(),
-            role: ServiceDidRole::Service,
-            state: ServiceDidState::Active,
-            authority: "authority".into(),
-            epoch: 1,
-            valid_from: 0,
-            valid_until: None,
-        }],
-        issuer_did: Some(ServiceDidBinding {
-            service_id: service_id.to_string(),
-            did: "did:key:issuer".into(),
-            role: ServiceDidRole::Issuer,
-            state: ServiceDidState::Active,
-            authority: "authority".into(),
-            epoch: 1,
-            valid_from: 0,
-            valid_until: None,
-        }),
+        role_bindings: bindings,
         state: ServiceIdentityState::Active,
     }
 }
 
-async fn signed_binding(service_id: &str) -> SelfIdentityBinding {
-    signed_binding_with_roles(service_id, vec!["service".into()]).await
+fn default_identity() -> ServiceIdentity {
+    identity(vec![
+        binding(
+            SERVICE_METHOD,
+            ServiceRole::Service,
+            None,
+            ServiceRoleBindingState::Active,
+            None,
+        ),
+        binding(
+            ISSUER_MAIL,
+            ServiceRole::Issuer,
+            Some("mail"),
+            ServiceRoleBindingState::Active,
+            None,
+        ),
+    ])
 }
 
-async fn signed_binding_with_roles(service_id: &str, roles: Vec<String>) -> SelfIdentityBinding {
-    let vault = MemoryKeystore::new();
+async fn generate_key(vault: &MemoryKeystore) -> (KeyId, [u8; 32]) {
     let key = vault
-        .generate(KeyNamespace::ChainAccount, KeyAlgorithm::Sr25519)
-        .await
-        .unwrap();
-    let public = vault.public_key(&key).await.unwrap();
-    let did_sdk::keyvault_core::PublicKey::Sr25519(public) = public else {
-        panic!("expected sr25519");
-    };
-    let authority = account_id_to_ss58(&public, 42);
-    let mut binding = SelfIdentityBinding {
-        version: 1,
-        binding_id: "binding-1".into(),
-        service_id: service_id.into(),
-        subject_did: "did:key:service".into(),
-        subject_kind: "service_did".into(),
-        roles,
-        scope_kind: "system".into(),
-        scope_id: service_id.into(),
-        authority_kind: "chain_account".into(),
-        authority,
-        issued_at: 1,
-        valid_from: 0,
-        valid_until: None,
-        epoch: 1,
-        signature: String::new(),
-    };
-    let preimage = binding.canonical_preimage();
-    let signature = vault.sign(&key, preimage.as_bytes()).await.unwrap();
-    binding.signature = hex::encode(signature.0);
-    binding
-}
-
-#[tokio::test]
-async fn credential_signature_and_time_validation() {
-    let binding = signed_binding("service:base").await;
-    assert!(binding.verify_signature().is_ok());
-    assert!(binding.is_valid_at(1));
-    assert!(binding.is_valid_at(1_000_000));
-
-    let mut tampered = binding.clone();
-    tampered.service_id = "service:other".into();
-    assert!(tampered.verify_signature().is_err());
-
-    let mut ambiguous_roles = binding.clone();
-    ambiguous_roles.roles = vec!["service,bad".into()];
-    assert!(ambiguous_roles.verify_signature().is_err());
-
-    let mut injected_field = binding.clone();
-    injected_field.scope_id = "scope\nextra".into();
-    assert!(injected_field.verify_signature().is_err());
-
-    let mut expired = binding;
-    expired.valid_until = Some(10);
-    assert!(!expired.is_valid_at(11));
-
-    assert!(
-        signed_binding_with_roles("service:base", Vec::new())
-            .await
-            .verify_signature()
-            .is_ok()
-    );
-}
-
-#[tokio::test]
-async fn manager_reads_and_verifies_bindings() {
-    let registry = TestRegistry {
-        identity: identity("service:base"),
-    };
-    let manager = ServiceIdentityManager::new(
-        did_manager(KeyNamespace::ServiceDid).await,
-        did_manager(KeyNamespace::IssuerDid).await,
-        Arc::new(registry),
-    )
-    .unwrap();
-    let service = manager.service_identity("service:base").await.unwrap();
-    assert_eq!(service.service_id, "service:base");
-    assert_eq!(
-        manager
-            .active_service_dids("service:base")
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        manager
-            .issuer_did("service:base")
-            .await
-            .unwrap()
-            .unwrap()
-            .did,
-        "did:key:issuer"
-    );
-
-    let binding = signed_binding("service:base").await;
-    let bytes = serde_json::to_vec(&binding).unwrap();
-    assert!(
-        manager
-            .verify_service_binding("service:base", "did:key:service", &bytes)
-            .await
-            .unwrap()
-            .valid
-    );
-    assert!(matches!(
-        manager
-            .verify_service_binding("service:base", "did:key:other", &bytes)
-            .await,
-        Err(ChainSdkError::ServiceIdentityBindingInvalid(_))
-    ));
-    assert!(
-        manager
-            .bindings("service:base")
-            .await
-            .unwrap()
-            .iter()
-            .any(|binding| binding.role == "issuer")
-    );
-    assert!(
-        manager
-            .verify_binding("service:base", "did:key:service", &bytes)
-            .await
-            .unwrap()
-            .valid
-    );
-}
-
-#[tokio::test]
-async fn manager_generates_local_service_and_issuer_dids() {
-    let registry = TestRegistry {
-        identity: identity("service:base"),
-    };
-    let manager = ServiceIdentityManager::new(
-        did_manager(KeyNamespace::ServiceDid).await,
-        did_manager(KeyNamespace::IssuerDid).await,
-        Arc::new(registry),
-    )
-    .unwrap();
-    let service = manager
-        .generate_local_service_did("service:base", Some("service"))
-        .await
-        .unwrap();
-    let issuer = manager
-        .generate_local_issuer_did("service:base", Some("issuer"))
-        .await
-        .unwrap();
-    assert!(service.active_did.starts_with("did:key:"));
-    assert!(issuer.active_did.starts_with("did:key:"));
-    assert_ne!(service.active_did, issuer.active_did);
-    assert_eq!(service.self_id, "service:base");
-    assert_eq!(issuer.self_id, "service:base");
-    let rotated = manager
-        .rotate_local_service_did("service:base")
-        .await
-        .unwrap();
-    assert_eq!(rotated.self_id, "service:base");
-    assert_ne!(rotated.active_did, service.active_did);
-}
-
-#[tokio::test]
-async fn local_generation_requires_a_non_empty_service_id() {
-    let registry = TestRegistry {
-        identity: identity("service:base"),
-    };
-    let manager = ServiceIdentityManager::new(
-        did_manager(KeyNamespace::ServiceDid).await,
-        did_manager(KeyNamespace::IssuerDid).await,
-        Arc::new(registry),
-    )
-    .unwrap();
-    let error = manager
-        .generate_local_service_did("", Some("service"))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(error, chain_sdk::ChainSdkError::SignerUnavailable(_)),
-        "empty ServiceID must not fall back to a DID-derived identity: {error:?}"
-    );
-}
-
-#[tokio::test]
-async fn expired_or_inactive_service_bindings_are_not_active() {
-    let mut expired = identity("service:base");
-    expired.service_dids[0].valid_until = Some(1);
-    expired.issuer_did.as_mut().unwrap().valid_until = Some(1);
-    let registry = TestRegistry { identity: expired };
-    let manager = ServiceIdentityManager::new(
-        did_manager(KeyNamespace::ServiceDid).await,
-        did_manager(KeyNamespace::IssuerDid).await,
-        Arc::new(registry),
-    )
-    .unwrap();
-    assert!(
-        manager
-            .active_service_dids("service:base")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(manager.issuer_did("service:base").await.unwrap().is_none());
-    assert!(manager.bindings("service:base").await.unwrap().is_empty());
-
-    let mut revoked = identity("service:base");
-    revoked.state = ServiceIdentityState::Revoked;
-    let registry = TestRegistry { identity: revoked };
-    let manager = ServiceIdentityManager::new(
-        did_manager(KeyNamespace::ServiceDid).await,
-        did_manager(KeyNamespace::IssuerDid).await,
-        Arc::new(registry),
-    )
-    .unwrap();
-    assert!(
-        manager
-            .active_service_dids("service:base")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(manager.issuer_did("service:base").await.unwrap().is_none());
-    assert!(manager.bindings("service:base").await.unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn local_identity_helper_requires_explicit_adoption_and_persists_state() {
-    let dir = tempfile::tempdir().unwrap();
-    let vault: Arc<dyn KeyVault> = Arc::new(MemoryKeystore::new());
-    let existing = vault
         .generate(KeyNamespace::ServiceDid, KeyAlgorithm::Ed25519)
         .await
         .unwrap();
-    let service_path = dir.path().join("service-state.json");
-    let issuer_path = dir.path().join("issuer-state.json");
-    let helper = LocalServiceIdentity::open(
-        Arc::clone(&vault),
-        Arc::new(FileSelfIdentityStateStore::new(&service_path)),
-        Arc::new(FileSelfIdentityStateStore::new(&issuer_path)),
-    )
-    .await
-    .unwrap();
+    let PublicKey::Ed25519(public) = vault.public_key(&key).await.unwrap() else {
+        panic!("expected ed25519");
+    };
+    (key, public)
+}
 
-    assert!(helper.list_service_dids().await.unwrap().is_empty());
-    let service = helper
-        .adopt_service_did_key("service:base", &existing, None)
-        .await
-        .unwrap();
-    assert_eq!(service.self_id, "service:base");
-    assert!(helper.list_issuer_dids().await.unwrap().is_empty());
-    assert_eq!(
-        helper
-            .find_active_service_did(&existing.0)
-            .await
-            .unwrap()
-            .unwrap()
-            .key_id,
-        existing
-    );
-    drop(helper);
+fn method(service_id: &str, fragment: &str, public: [u8; 32]) -> VerificationMethod {
+    let did_key = encode_did_key(&public);
+    VerificationMethod {
+        id: format!("{service_id}#{fragment}"),
+        controller: service_id.into(),
+        public_key_bytes: did_key
+            .strip_prefix("did:key:")
+            .map(|encoded| {
+                did_sdk::did::decode_multibase_key(encoded)
+                    .unwrap()
+                    .to_vec()
+            })
+            .unwrap(),
+    }
+}
 
-    let reopened = LocalServiceIdentity::open(
-        vault,
-        Arc::new(FileSelfIdentityStateStore::new(&service_path)),
-        Arc::new(FileSelfIdentityStateStore::new(&issuer_path)),
-    )
-    .await
-    .unwrap();
-    assert_eq!(reopened.list_service_dids().await.unwrap().len(), 1);
+fn document(service_id: &str, methods: Vec<VerificationMethod>) -> DidDocument {
+    DidDocument {
+        id: service_id.into(),
+        verification_methods: methods,
+        authentication: vec![format!("{service_id}#service")],
+        assertion_method: vec![
+            format!("{service_id}#issuer-mail"),
+            format!("{service_id}#issuer-mail-2"),
+        ],
+    }
+}
+
+#[test]
+fn service_id_must_be_a_canonical_bare_did_web() {
+    assert!(validate_service_id("did:web:gateway.example.com").is_ok());
+    assert!(validate_service_id("did:web:gateway.example.com:tenant").is_ok());
+    for invalid in [
+        "service:base",
+        "did:web:gateway.example.com#service",
+        "did:web:gateway.example.com?x=1",
+        "did:web:Gateway.example.com",
+        "did:web:localhost",
+        "did:web:127.0.0.1",
+        "did:web:10.0.0.1",
+        "did:web:gateway.example.com:",
+    ] {
+        assert!(
+            validate_service_id(invalid).is_err(),
+            "{invalid} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn verification_method_must_belong_to_the_service_id_and_have_a_fragment() {
+    assert!(validate_verification_method(SERVICE_ID, ISSUER_MAIL).is_ok());
+    assert!(validate_verification_method(SERVICE_ID, SERVICE_ID).is_err());
     assert!(
-        reopened
-            .find_active_service_did(&existing.0)
-            .await
-            .unwrap()
-            .is_some()
+        validate_verification_method(SERVICE_ID, "did:web:other.example.com#issuer-mail").is_err()
+    );
+    assert!(validate_verification_method(SERVICE_ID, "did:web:gateway.example.com#").is_err());
+}
+
+#[test]
+fn role_scope_consistency_is_enforced() {
+    assert!(validate_service_role_scope(ServiceRole::Service, None).is_ok());
+    assert!(validate_service_role_scope(ServiceRole::Service, Some("mail")).is_err());
+    assert!(validate_service_role_scope(ServiceRole::Issuer, Some("mail")).is_ok());
+    assert!(validate_service_role_scope(ServiceRole::Issuer, Some("mail")).is_ok());
+    assert!(validate_service_role_scope(ServiceRole::Issuer, None).is_err());
+    assert!(validate_service_role_scope(ServiceRole::Issuer, Some("")).is_err());
+}
+
+#[test]
+fn did_document_relationship_and_controller_validation() {
+    let public = [7u8; 32];
+    let doc = document(
+        SERVICE_ID,
+        vec![
+            method(SERVICE_ID, "service", public),
+            method(SERVICE_ID, "issuer-mail", public),
+        ],
+    );
+    assert!(
+        verify_service_did_web_method(&doc, SERVICE_ID, SERVICE_METHOD, ServiceRole::Service)
+            .is_ok()
+    );
+    assert!(
+        verify_service_did_web_method(&doc, SERVICE_ID, ISSUER_MAIL, ServiceRole::Issuer).is_ok()
+    );
+
+    // A service method must not be authorized via assertionMethod, and vice versa.
+    assert!(
+        verify_service_did_web_method(&doc, SERVICE_ID, ISSUER_MAIL, ServiceRole::Service).is_err()
+    );
+    assert!(
+        verify_service_did_web_method(&doc, SERVICE_ID, SERVICE_METHOD, ServiceRole::Issuer)
+            .is_err()
+    );
+    // Missing method.
+    assert!(
+        verify_service_did_web_method(&doc, SERVICE_ID, ISSUER_MAIL_2, ServiceRole::Issuer)
+            .is_err()
+    );
+    // Controller mismatch.
+    let mut wrong_controller = doc.clone();
+    wrong_controller.verification_methods[0].controller = "did:web:other.example.com".into();
+    assert!(
+        verify_service_did_web_method(
+            &wrong_controller,
+            SERVICE_ID,
+            SERVICE_METHOD,
+            ServiceRole::Service
+        )
+        .is_err()
+    );
+    // Document id mismatch.
+    let mut wrong_id = doc.clone();
+    wrong_id.id = "did:web:other.example.com".into();
+    assert!(
+        verify_service_did_web_method(&wrong_id, SERVICE_ID, SERVICE_METHOD, ServiceRole::Service)
+            .is_err()
+    );
+}
+
+#[test]
+fn role_binding_requires_active_state_validity_role_and_scope() {
+    let public = [7u8; 32];
+    let doc = document(
+        SERVICE_ID,
+        vec![
+            method(SERVICE_ID, "service", public),
+            method(SERVICE_ID, "issuer-mail", public),
+        ],
+    );
+    let identity = default_identity();
+    assert!(
+        verify_service_role_binding(
+            &identity,
+            &doc,
+            SERVICE_METHOD,
+            ServiceRole::Service,
+            None,
+            10
+        )
+        .is_ok()
+    );
+    assert!(
+        verify_service_role_binding(
+            &identity,
+            &doc,
+            ISSUER_MAIL,
+            ServiceRole::Issuer,
+            Some("mail"),
+            10
+        )
+        .is_ok()
+    );
+
+    // Wrong scope / role.
+    assert!(
+        verify_service_role_binding(
+            &identity,
+            &doc,
+            ISSUER_MAIL,
+            ServiceRole::Issuer,
+            Some("platform:acme"),
+            10
+        )
+        .is_err()
+    );
+    assert!(
+        verify_service_role_binding(&identity, &doc, ISSUER_MAIL, ServiceRole::Issuer, None, 10)
+            .is_err()
+    );
+
+    // Revoked / expired binding.
+    let mut revoked = default_identity();
+    revoked.role_bindings[1].state = ServiceRoleBindingState::Revoked;
+    assert!(
+        verify_service_role_binding(
+            &revoked,
+            &doc,
+            ISSUER_MAIL,
+            ServiceRole::Issuer,
+            Some("mail"),
+            10
+        )
+        .is_err()
+    );
+    let mut expired = default_identity();
+    expired.role_bindings[1].valid_until = Some(5);
+    assert!(
+        verify_service_role_binding(
+            &expired,
+            &doc,
+            ISSUER_MAIL,
+            ServiceRole::Issuer,
+            Some("mail"),
+            10
+        )
+        .is_err()
+    );
+    assert!(
+        verify_service_role_binding(
+            &expired,
+            &doc,
+            ISSUER_MAIL,
+            ServiceRole::Issuer,
+            Some("mail"),
+            5
+        )
+        .is_ok()
+    );
+
+    // Suspended service identity.
+    let mut suspended = default_identity();
+    suspended.state = ServiceIdentityState::Suspended;
+    assert!(suspended.active_role_bindings(10).is_empty());
+    assert!(
+        verify_service_role_binding(
+            &suspended,
+            &doc,
+            ISSUER_MAIL,
+            ServiceRole::Issuer,
+            Some("mail"),
+            10
+        )
+        .is_err()
     );
 }
 
 #[tokio::test]
-async fn service_manager_factory_wires_the_binding_provider() {
+async fn signature_verification_and_stateless_signer() {
+    let vault = MemoryKeystore::new();
+    let (key, public) = generate_key(&vault).await;
+    let doc = document(SERVICE_ID, vec![method(SERVICE_ID, "issuer-mail", public)]);
     let registry = TestRegistry {
-        identity: identity("service:base"),
+        identity: default_identity(),
     };
-    let vault: Arc<dyn KeyVault> = Arc::new(MemoryKeystore::new());
-    let manager = ServiceIdentityManager::from_vault(
-        vault,
-        Arc::new(MemorySelfIdentityStateStore::new()),
-        Arc::new(MemorySelfIdentityStateStore::new()),
-        Arc::new(registry),
+    let resolver = TestResolver {
+        document: doc.clone(),
+    };
+    let signer = ServiceSigner::new(
+        SERVICE_ID,
+        key.clone(),
+        ISSUER_MAIL,
+        ServiceRole::Issuer,
+        Some("mail".into()),
     )
-    .await
     .unwrap();
-    let bindings = manager.local_bindings("service:base").await.unwrap();
-    assert!(bindings.iter().any(|binding| binding.role == "service"));
-    assert!(bindings.iter().any(|binding| binding.role == "issuer"));
-    let binding = signed_binding("service:base").await;
-    let bytes = serde_json::to_vec(&binding).unwrap();
-    let verification = manager
-        .local_verify_binding("service:base", "did:key:service", &bytes)
+    let payload = b"issue:mail";
+    let signature = signer
+        .sign(&vault, &registry, &resolver, payload)
         .await
         .unwrap();
-    assert!(verification.valid);
+    let verified = verify_service_role_signature(
+        &registry.identity,
+        &doc,
+        ISSUER_MAIL,
+        ServiceRole::Issuer,
+        Some("mail"),
+        10,
+        payload,
+        &signature.0,
+    )
+    .unwrap();
+    assert_eq!(verified.verification_method, ISSUER_MAIL);
+
+    // Wrong payload and wrong key both fail closed.
+    assert!(
+        verify_service_role_signature(
+            &registry.identity,
+            &doc,
+            ISSUER_MAIL,
+            ServiceRole::Issuer,
+            Some("mail"),
+            10,
+            b"other",
+            &signature.0,
+        )
+        .is_err()
+    );
+    let mut wrong_document = doc.clone();
+    wrong_document.verification_methods[0].public_key_bytes = vec![9u8; 32];
+    assert!(
+        verify_service_role_signature(
+            &registry.identity,
+            &wrong_document,
+            ISSUER_MAIL,
+            ServiceRole::Issuer,
+            Some("mail"),
+            10,
+            payload,
+            &signature.0,
+        )
+        .is_err()
+    );
+
+    // Signing stops once the binding is revoked.
+    let mut revoked = default_identity();
+    revoked.role_bindings[1].state = ServiceRoleBindingState::Revoked;
+    let revoked_registry = TestRegistry { identity: revoked };
+    assert!(
+        signer
+            .sign(&vault, &revoked_registry, &resolver, payload)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn key_rotation_uses_a_new_method_and_overlapping_active_bindings() {
+    let vault = MemoryKeystore::new();
+    let (key1, public1) = generate_key(&vault).await;
+    let (key2, public2) = generate_key(&vault).await;
+    let doc = document(
+        SERVICE_ID,
+        vec![
+            method(SERVICE_ID, "issuer-mail", public1),
+            method(SERVICE_ID, "issuer-mail-2", public2),
+        ],
+    );
+    let identity = identity(vec![
+        binding(
+            ISSUER_MAIL,
+            ServiceRole::Issuer,
+            Some("mail"),
+            ServiceRoleBindingState::Active,
+            None,
+        ),
+        binding(
+            ISSUER_MAIL_2,
+            ServiceRole::Issuer,
+            Some("mail"),
+            ServiceRoleBindingState::Active,
+            None,
+        ),
+    ]);
+    // Both old and new bindings are active during the overlap.
+    assert_eq!(identity.active_role_bindings(10).len(), 2);
+    let registry = TestRegistry {
+        identity: identity.clone(),
+    };
+    let resolver = TestResolver {
+        document: doc.clone(),
+    };
+    let signer1 = ServiceSigner::new(
+        SERVICE_ID,
+        key1,
+        ISSUER_MAIL,
+        ServiceRole::Issuer,
+        Some("mail".into()),
+    )
+    .unwrap();
+    let signer2 = ServiceSigner::new(
+        SERVICE_ID,
+        key2,
+        ISSUER_MAIL_2,
+        ServiceRole::Issuer,
+        Some("mail".into()),
+    )
+    .unwrap();
+    let signature1 = signer1
+        .sign(&vault, &registry, &resolver, b"roll")
+        .await
+        .unwrap();
+    let signature2 = signer2
+        .sign(&vault, &registry, &resolver, b"roll")
+        .await
+        .unwrap();
+    assert_ne!(signature1.0, signature2.0);
+
+    // After the overlap the old binding is revoked; only the new method is accepted.
+    let mut rotated = identity;
+    rotated.role_bindings[0].state = ServiceRoleBindingState::Revoked;
+    let rotated_registry = TestRegistry { identity: rotated };
+    assert!(
+        signer1
+            .sign(&vault, &rotated_registry, &resolver, b"roll")
+            .await
+            .is_err()
+    );
+    assert!(
+        signer2
+            .sign(&vault, &rotated_registry, &resolver, b"roll")
+            .await
+            .is_ok()
+    );
+    assert!(
+        verify_service_role_signature(
+            &rotated_registry.identity,
+            &doc,
+            ISSUER_MAIL,
+            ServiceRole::Issuer,
+            Some("mail"),
+            10,
+            b"roll",
+            &signature1.0,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn service_signer_shape_validation() {
+    assert!(
+        ServiceSigner::new(
+            SERVICE_ID,
+            KeyId("service-did/key-1".into()),
+            ISSUER_MAIL,
+            ServiceRole::Issuer,
+            Some("mail".into())
+        )
+        .is_ok()
+    );
+    assert!(
+        ServiceSigner::new(
+            "service:base",
+            KeyId("service-did/key-1".into()),
+            "did:web:gateway.example.com#issuer-mail",
+            ServiceRole::Issuer,
+            Some("mail".into())
+        )
+        .is_err()
+    );
+    assert!(
+        ServiceSigner::new(
+            SERVICE_ID,
+            KeyId("service-did/key-1".into()),
+            "did:web:gateway.example.com#issuer-mail",
+            ServiceRole::Service,
+            Some("mail".into())
+        )
+        .is_err()
+    );
 }

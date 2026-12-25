@@ -134,6 +134,9 @@ pub(crate) fn map_vault_err(error: did_sdk::keyvault_core::KeyVaultError) -> Cha
         KE::InvalidPassword => ChainSdkError::SignerUnavailable("invalid keystore password".into()),
         KE::Locked => ChainSdkError::SignerUnavailable("keystore locked".into()),
         KE::SigningFailed(message) => ChainSdkError::SigningFailed(message),
+        KE::AgreementFailed(message) => {
+            ChainSdkError::SigningFailed(format!("key agreement failed: {message}"))
+        }
         KE::DerivationFailed(message) => {
             ChainSdkError::SigningFailed(format!("key derivation failed: {message}"))
         }

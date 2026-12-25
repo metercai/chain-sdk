@@ -1,23 +1,22 @@
-//! Service identity runtime extension (M3 Self Identity supplement).
+//! Service identity (`did:web` ServiceID) model and verification.
 //!
-//! - chain-sdk owns runtime read/verification and local DID lifecycle;
-//! - chain-owner-sdk owns governance/registry writes;
-//! - key/DID lifecycle is delegated to did-sdk `SelfIdentityManager`.
+//! A ServiceID is a stable, canonical, bare `did:web` DID (no fragment). Role and
+//! business-scope authorization is recorded by chain-owner as [`ServiceRoleBinding`]s
+//! keyed by the full `verification_method` DID URL. The DID document publishes keys and
+//! verification relationships only; it never records a Host or a business scope.
+//!
+//! Signing is stateless: [`ServiceSigner`] carries no local active/inactive history. Before
+//! signing it resolves the ServiceID document, reads the attested registry identity, validates
+//! the role binding against the document relationship, and only then asks the KeyVault to sign.
 
-use std::sync::{Arc, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use did_sdk::keyvault_core::KeyVault;
-use did_sdk::keyvault_core::crypto::{sr25519, ss58_to_account_id};
-use did_sdk::keyvault_core::{KeyId, KeyNamespace};
-use did_sdk::{
-    SelfIdentity as DidSelfIdentity, SelfIdentityBindingProvider, SelfIdentityBindingVerification,
-    SelfIdentityBindingView, SelfIdentityManager, SelfIdentityStateStore,
-};
+use did_sdk::keyvault_core::{KeyId, KeyVault};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ChainSdkError;
+use crate::{DidDocument, Ed25519Signature};
 
 /// Service category; ServiceID semantics follow D13.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -42,20 +41,47 @@ impl ServiceKind {
     }
 }
 
-/// Role of a binding/credential.
+/// Verification role of a ServiceID verification method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ServiceDidRole {
-    /// Service instance identity.
+pub enum ServiceRole {
+    /// Service instance authentication (`authentication` relationship).
     Service,
-    /// Anchor issuer identity.
+    /// Anchor issuer (`assertionMethod` relationship).
     Issuer,
 }
 
-/// Binding state.
+impl ServiceRole {
+    /// Stable string form (`service` / `issuer`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Service => "service",
+            Self::Issuer => "issuer",
+        }
+    }
+
+    /// Parse the stable string form.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "service" => Some(Self::Service),
+            "issuer" => Some(Self::Issuer),
+            _ => None,
+        }
+    }
+
+    /// DID document verification relationship required for this role.
+    pub fn relationship(self) -> &'static str {
+        match self {
+            Self::Service => "authentication",
+            Self::Issuer => "assertionMethod",
+        }
+    }
+}
+
+/// Role binding state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ServiceDidState {
+pub enum ServiceRoleBindingState {
     /// Active binding.
     Active,
     /// Revoked binding.
@@ -76,18 +102,22 @@ pub enum ServiceIdentityState {
     Revoked,
 }
 
-/// A service DID binding returned by the registry/runtime.
+/// chain-owner authorization of one `did:web` verification method for a role and business scope.
+///
+/// `verification_method` is the full DID URL (fragment included) and its DID part must equal
+/// the owning [`ServiceIdentity::service_id`]. Several active bindings may share the same
+/// role/scope during a key-rotation overlap; they differ by `verification_method`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServiceDidBinding {
-    /// Stable service ID.
-    pub service_id: String,
-    /// ServiceDID or IssuerDID.
-    pub did: String,
-    /// Binding role.
-    pub role: ServiceDidRole,
+pub struct ServiceRoleBinding {
+    /// Full verification method DID URL (e.g. `did:web:gateway.example.com#issuer-mail`).
+    pub verification_method: String,
+    /// Role this method is authorized for.
+    pub role: ServiceRole,
+    /// Business scope; `None` for the service role, non-empty for the issuer role.
+    pub scope: Option<String>,
     /// Binding state.
-    pub state: ServiceDidState,
-    /// SS58 authority identifier.
+    pub state: ServiceRoleBindingState,
+    /// SS58 authority identifier that issued the binding.
     pub authority: String,
     /// Delegation epoch.
     pub epoch: u64,
@@ -97,7 +127,7 @@ pub struct ServiceDidBinding {
     pub valid_until: Option<u64>,
 }
 
-impl ServiceDidBinding {
+impl ServiceRoleBinding {
     /// Check the binding's validity window at `now` (Unix seconds).
     pub fn is_valid_at(&self, now: u64) -> bool {
         now >= self.valid_from
@@ -105,21 +135,52 @@ impl ServiceDidBinding {
                 .valid_until
                 .is_none_or(|until| until == 0 || now <= until)
     }
+
+    /// Whether the binding is active (state and validity window) at `now`.
+    pub fn is_active_at(&self, now: u64) -> bool {
+        self.state == ServiceRoleBindingState::Active && self.is_valid_at(now)
+    }
 }
 
-/// Service identity record.
+/// Service identity record held by chain-owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceIdentity {
-    /// Stable service ID.
+    /// Stable, canonical `did:web` ServiceID (no fragment).
     pub service_id: String,
     /// Service category.
     pub service_kind: ServiceKind,
-    /// ServiceDID bindings (multiple active entries are reserved for future HA).
-    pub service_dids: Vec<ServiceDidBinding>,
-    /// Current issuer binding.
-    pub issuer_did: Option<ServiceDidBinding>,
+    /// Role/scope authorization bindings, keyed by full verification method DID URL.
+    pub role_bindings: Vec<ServiceRoleBinding>,
     /// Service state.
     pub state: ServiceIdentityState,
+}
+
+impl ServiceIdentity {
+    /// Active, currently valid role bindings; empty when the service identity is not active.
+    pub fn active_role_bindings(&self, now: u64) -> Vec<&ServiceRoleBinding> {
+        if self.state != ServiceIdentityState::Active {
+            return Vec::new();
+        }
+        self.role_bindings
+            .iter()
+            .filter(|binding| binding.is_active_at(now))
+            .collect()
+    }
+
+    /// Find the active binding for an exact verification method, role and scope.
+    pub fn find_active_role_binding(
+        &self,
+        verification_method: &str,
+        role: ServiceRole,
+        scope: Option<&str>,
+        now: u64,
+    ) -> Option<&ServiceRoleBinding> {
+        self.active_role_bindings(now).into_iter().find(|binding| {
+            binding.verification_method == verification_method
+                && binding.role == role
+                && binding.scope.as_deref() == scope
+        })
+    }
 }
 
 /// Binding verification result.
@@ -129,137 +190,6 @@ pub struct ServiceBindingVerification {
     pub valid: bool,
     /// Failure reason.
     pub reason: Option<String>,
-}
-
-/// Unified service binding credential (`SelfIdentityBinding-v1`, D15).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SelfIdentityBinding {
-    /// Credential version (currently 1).
-    pub version: u8,
-    /// Binding id/nonce.
-    pub binding_id: String,
-    /// Stable service ID.
-    pub service_id: String,
-    /// ServiceDID or IssuerDID.
-    pub subject_did: String,
-    /// `service_did` or `issuer_did`.
-    pub subject_kind: String,
-    /// Roles, sorted by the issuer.
-    pub roles: Vec<String>,
-    /// `system`, `platform`, or `chain_owner`.
-    pub scope_kind: String,
-    /// Scope identifier.
-    pub scope_id: String,
-    /// Must be `chain_account` in this version.
-    pub authority_kind: String,
-    /// SS58 chain-account authority.
-    pub authority: String,
-    /// Issued-at Unix seconds.
-    pub issued_at: u64,
-    /// Valid-from Unix seconds.
-    pub valid_from: u64,
-    /// Valid-until Unix seconds; None = no expiry.
-    pub valid_until: Option<u64>,
-    /// Delegation epoch.
-    pub epoch: u64,
-    /// Lowercase-hex SS58 `Sr25519` signature.
-    pub signature: String,
-}
-
-impl SelfIdentityBinding {
-    /// Canonical line preimage (chain-sdk §15.4).
-    pub fn canonical_preimage(&self) -> String {
-        let fields = [
-            self.binding_id.clone(),
-            self.service_id.clone(),
-            self.subject_did.clone(),
-            self.subject_kind.clone(),
-            self.roles.join(","),
-            self.scope_kind.clone(),
-            self.scope_id.clone(),
-            self.authority_kind.clone(),
-            self.authority.clone(),
-            self.issued_at.to_string(),
-            self.valid_from.to_string(),
-            self.valid_until.unwrap_or(0).to_string(),
-            self.epoch.to_string(),
-        ];
-        format!("SelfIdentityBinding-v1\n{}\n", fields.join("\n"))
-    }
-
-    /// Verify the SS58 Sr25519 signature over the canonical preimage.
-    pub fn verify_signature(&self) -> Result<(), ChainSdkError> {
-        let fields = [
-            self.binding_id.as_str(),
-            self.service_id.as_str(),
-            self.subject_did.as_str(),
-            self.subject_kind.as_str(),
-            self.scope_kind.as_str(),
-            self.scope_id.as_str(),
-            self.authority_kind.as_str(),
-            self.authority.as_str(),
-        ];
-        if fields
-            .iter()
-            .any(|field| field.contains('\n') || field.contains('\r'))
-        {
-            return Err(ChainSdkError::ServiceIdentityBindingInvalid(
-                "credential fields must not contain line breaks".into(),
-            ));
-        }
-        if self.roles.iter().any(|role| {
-            role.is_empty() || role.contains(',') || role.contains('\n') || role.contains('\r')
-        }) {
-            return Err(ChainSdkError::ServiceIdentityBindingInvalid(
-                "roles must be non-empty and must not contain commas or line breaks".into(),
-            ));
-        }
-        if self.version != 1 {
-            return Err(ChainSdkError::ServiceIdentityBindingInvalid(format!(
-                "unsupported credential version {}",
-                self.version
-            )));
-        }
-        if self.authority_kind != "chain_account" {
-            return Err(ChainSdkError::ServiceIdentityBindingInvalid(
-                "authority_kind must be chain_account".into(),
-            ));
-        }
-        if self.subject_kind != "service_did" && self.subject_kind != "issuer_did" {
-            return Err(ChainSdkError::ServiceIdentityBindingInvalid(
-                "subject_kind must be service_did or issuer_did".into(),
-            ));
-        }
-        if self.scope_kind != "system"
-            && self.scope_kind != "platform"
-            && self.scope_kind != "chain_owner"
-        {
-            return Err(ChainSdkError::ServiceIdentityBindingInvalid(
-                "scope_kind must be system, platform, or chain_owner".into(),
-            ));
-        }
-        let account = ss58_to_account_id(&self.authority).map_err(|error| {
-            ChainSdkError::ServiceIdentityBindingInvalid(format!("authority SS58: {error}"))
-        })?;
-        let signature = hex::decode(&self.signature).map_err(|error| {
-            ChainSdkError::ServiceIdentityBindingInvalid(format!("signature hex: {error}"))
-        })?;
-        let preimage = self.canonical_preimage();
-        if !sr25519::verify(&account, preimage.as_bytes(), &signature) {
-            return Err(ChainSdkError::ServiceIdentityBindingInvalid(
-                "credential signature verification failed".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Check time validity at `now` (Unix seconds).
-    pub fn is_valid_at(&self, now: u64) -> bool {
-        now >= self.valid_from
-            && self
-                .valid_until
-                .is_none_or(|until| until == 0 || now <= until)
-    }
 }
 
 /// Runtime service registry/verification interface.
@@ -285,563 +215,311 @@ pub trait ServiceIdentityRegistry: Send + Sync {
         service_id: &str,
     ) -> Result<ServiceIdentity, ChainSdkError>;
 
-    /// Verify an authority credential (already parsed/validated by the caller).
+    /// Verify a service identity credential against the registry's authority/revocation state.
     async fn verify_delegation(
         &self,
         credential: &[u8],
     ) -> Result<ServiceBindingVerification, ChainSdkError>;
 }
 
-/// Registry-free local ServiceDID/IssuerDID lifecycle helper.
-///
-/// This is the service bootstrap facade for hosts such as AIMail's gateway.
-/// It owns persistence through host-supplied state stores and never imports
-/// vault keys implicitly; call the explicit adoption methods when adopting a
-/// pre-existing KeyVault namespace.
-pub struct LocalServiceIdentity {
-    service_dids: Arc<SelfIdentityManager>,
-    issuer_dids: Arc<SelfIdentityManager>,
-}
-
-impl LocalServiceIdentity {
-    /// Open both did-sdk self-identity managers over a shared host KeyVault.
-    pub async fn open(
-        vault: Arc<dyn KeyVault>,
-        service_state: Arc<dyn SelfIdentityStateStore>,
-        issuer_state: Arc<dyn SelfIdentityStateStore>,
-    ) -> Result<Self, ChainSdkError> {
-        let service_dids = SelfIdentityManager::open(
-            Arc::clone(&vault),
-            KeyNamespace::ServiceDid,
-            None,
-            service_state,
-        )
-        .await
-        .map_err(crate::did_adapter::map_did_err)?;
-        let issuer_dids =
-            SelfIdentityManager::open(vault, KeyNamespace::IssuerDid, None, issuer_state)
-                .await
-                .map_err(crate::did_adapter::map_did_err)?;
-        Ok(Self {
-            service_dids: Arc::new(service_dids),
-            issuer_dids: Arc::new(issuer_dids),
-        })
-    }
-
-    /// Explicitly adopt one existing ServiceDID key under a stable ServiceID.
-    pub async fn adopt_service_did_key(
-        &self,
-        service_id: &str,
-        key_id: &KeyId,
-        label: Option<&str>,
-    ) -> Result<DidSelfIdentity, ChainSdkError> {
-        self.service_dids
-            .adopt_key(service_id, key_id, label)
-            .await
-            .map_err(crate::did_adapter::map_did_err)
-    }
-
-    /// Explicitly adopt one existing IssuerDID key under a stable ServiceID.
-    pub async fn adopt_issuer_did_key(
-        &self,
-        service_id: &str,
-        key_id: &KeyId,
-        label: Option<&str>,
-    ) -> Result<DidSelfIdentity, ChainSdkError> {
-        self.issuer_dids
-            .adopt_key(service_id, key_id, label)
-            .await
-            .map_err(crate::did_adapter::map_did_err)
-    }
-
-    /// List all managed ServiceDID identities.
-    pub async fn list_service_dids(&self) -> Result<Vec<DidSelfIdentity>, ChainSdkError> {
-        self.service_dids
-            .list()
-            .await
-            .map_err(crate::did_adapter::map_did_err)
-    }
-
-    /// List all managed IssuerDID identities.
-    pub async fn list_issuer_dids(&self) -> Result<Vec<DidSelfIdentity>, ChainSdkError> {
-        self.issuer_dids
-            .list()
-            .await
-            .map_err(crate::did_adapter::map_did_err)
-    }
-
-    /// Find an active managed ServiceDID by configured KeyId.
-    pub async fn find_active_service_did(
-        &self,
-        key_id: &str,
-    ) -> Result<Option<DidSelfIdentity>, ChainSdkError> {
-        Ok(self
-            .list_service_dids()
-            .await?
-            .into_iter()
-            .find(|identity| {
-                identity.state == did_sdk::SelfIdentityState::Active && identity.key_id.0 == key_id
-            }))
-    }
-
-    /// Find an active managed IssuerDID by configured KeyId.
-    pub async fn find_active_issuer_did(
-        &self,
-        key_id: &str,
-    ) -> Result<Option<DidSelfIdentity>, ChainSdkError> {
-        Ok(self.list_issuer_dids().await?.into_iter().find(|identity| {
-            identity.state == did_sdk::SelfIdentityState::Active && identity.key_id.0 == key_id
-        }))
-    }
-
-    /// Generate and persist the initial ServiceDID for a stable ServiceID.
-    pub async fn generate_service_did(
-        &self,
-        service_id: &str,
-        label: Option<&str>,
-    ) -> Result<DidSelfIdentity, ChainSdkError> {
-        self.service_dids
-            .create(service_id, label)
-            .await
-            .map_err(crate::did_adapter::map_did_err)
-    }
-
-    /// Generate and persist the initial IssuerDID for a stable ServiceID.
-    pub async fn generate_issuer_did(
-        &self,
-        service_id: &str,
-        label: Option<&str>,
-    ) -> Result<DidSelfIdentity, ChainSdkError> {
-        self.issuer_dids
-            .create(service_id, label)
-            .await
-            .map_err(crate::did_adapter::map_did_err)
-    }
-
-    /// Rotate the local ServiceDID while preserving its stable ServiceID.
-    pub async fn rotate_service_did(
-        &self,
-        service_id: &str,
-    ) -> Result<DidSelfIdentity, ChainSdkError> {
-        self.service_dids
-            .rotate(service_id)
-            .await
-            .map_err(crate::did_adapter::map_did_err)
-    }
-
-    /// Rotate the local IssuerDID while preserving its stable ServiceID.
-    pub async fn rotate_issuer_did(
-        &self,
-        service_id: &str,
-    ) -> Result<DidSelfIdentity, ChainSdkError> {
-        self.issuer_dids
-            .rotate(service_id)
-            .await
-            .map_err(crate::did_adapter::map_did_err)
-    }
-}
-
-/// Service identity runtime manager.
-///
-/// Governance writes are performed by chain-owner-sdk's `ServiceRegistryAdmin`; this type only
-/// reads/verifies and creates local DIDs through did-sdk.
-pub struct ServiceIdentityManager {
-    service_dids: Arc<SelfIdentityManager>,
-    issuer_dids: Arc<SelfIdentityManager>,
-    registry: Arc<dyn ServiceIdentityRegistry>,
-}
-
-struct ProviderSlot {
-    provider: Arc<OnceLock<Weak<dyn SelfIdentityBindingProvider>>>,
-}
-
+/// Resolve the live `did:web` document for a ServiceID.
 #[async_trait]
-impl SelfIdentityBindingProvider for ProviderSlot {
-    async fn bindings(
+pub trait ServiceDidWebResolver: Send + Sync {
+    /// Resolve `service_id` and return its DID document.
+    async fn resolve_service_document(
         &self,
-        self_id: &str,
-    ) -> Result<Vec<SelfIdentityBindingView>, did_sdk::DidSdkError> {
-        let provider = self
-            .provider
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or(did_sdk::DidSdkError::SelfIdentityBindingUnavailable)?;
-        provider.bindings(self_id).await
-    }
+        service_id: &str,
+    ) -> Result<DidDocument, ChainSdkError>;
+}
 
-    async fn verify_binding(
-        &self,
-        self_id: &str,
-        did: &str,
-        credential: &[u8],
-    ) -> Result<SelfIdentityBindingVerification, did_sdk::DidSdkError> {
-        let provider = self
-            .provider
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or(did_sdk::DidSdkError::SelfIdentityBindingUnavailable)?;
-        provider.verify_binding(self_id, did, credential).await
+/// Validate that `service_id` is a canonical, bare `did:web` DID (no fragment or query).
+pub fn validate_service_id(service_id: &str) -> Result<(), ChainSdkError> {
+    let rest = service_id.strip_prefix("did:web:").ok_or_else(|| {
+        ChainSdkError::ServiceIdentityBindingInvalid("ServiceID must be a did:web DID".into())
+    })?;
+    if rest.is_empty()
+        || service_id.contains('#')
+        || service_id.contains('?')
+        || service_id.chars().any(char::is_whitespace)
+    {
+        return Err(ChainSdkError::ServiceIdentityBindingInvalid(
+            "ServiceID must be a canonical bare did:web DID without fragment or query".into(),
+        ));
+    }
+    let mut parts = rest.split(':');
+    let host = parts.next().unwrap_or_default();
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|character| matches!(character, '/' | '\\' | '@' | '?' | '#'))
+    {
+        return Err(ChainSdkError::ServiceIdentityBindingInvalid(
+            "ServiceID does not have a valid did:web host".into(),
+        ));
+    }
+    let unescaped = host.replace("%3A", "").replace("%3a", "");
+    if unescaped.contains('%') || unescaped != unescaped.to_ascii_lowercase() {
+        return Err(ChainSdkError::ServiceIdentityBindingInvalid(
+            "ServiceID did:web host must be lowercase and use canonical percent-encoding".into(),
+        ));
+    }
+    let host_for_privacy = host.replace("%3A", ":").replace("%3a", ":");
+    if is_private_did_web_host(&host_for_privacy) {
+        return Err(ChainSdkError::ServiceIdentityBindingInvalid(
+            "ServiceID did:web host must not be localhost or a private address".into(),
+        ));
+    }
+    for segment in parts {
+        if segment.is_empty()
+            || segment.chars().any(|character| {
+                matches!(character, '/' | '\\' | '?' | '#' | '@') || character.is_whitespace()
+            })
+        {
+            return Err(ChainSdkError::ServiceIdentityBindingInvalid(
+                "ServiceID has an invalid did:web path segment".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that `verification_method` is a full DID URL under `service_id` (fragment included).
+pub fn validate_verification_method(
+    service_id: &str,
+    verification_method: &str,
+) -> Result<(), ChainSdkError> {
+    let Some((did, fragment)) = verification_method.split_once('#') else {
+        return Err(ChainSdkError::ServiceIdentityBindingInvalid(
+            "verification_method must be a full DID URL with a fragment".into(),
+        ));
+    };
+    if did != service_id {
+        return Err(ChainSdkError::ServiceIdentityBindingInvalid(format!(
+            "verification_method {verification_method} does not belong to ServiceID {service_id}"
+        )));
+    }
+    if fragment.is_empty()
+        || fragment.contains('#')
+        || fragment.chars().any(char::is_whitespace)
+        || verification_method.contains('?')
+    {
+        return Err(ChainSdkError::ServiceIdentityBindingInvalid(
+            "verification_method has an invalid DID URL fragment".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate role/scope consistency: service has no scope, issuer has a non-empty scope.
+pub fn validate_service_role_scope(
+    role: ServiceRole,
+    scope: Option<&str>,
+) -> Result<(), ChainSdkError> {
+    match (role, scope) {
+        (ServiceRole::Service, None) => Ok(()),
+        (ServiceRole::Service, Some(_)) => Err(ChainSdkError::ServiceIdentityBindingInvalid(
+            "service role must not have a business scope".into(),
+        )),
+        (ServiceRole::Issuer, Some(scope)) if !scope.is_empty() && !scope.contains('\n') => Ok(()),
+        (ServiceRole::Issuer, _) => Err(ChainSdkError::ServiceIdentityBindingInvalid(
+            "issuer role requires a non-empty scope".into(),
+        )),
     }
 }
 
-impl ServiceIdentityManager {
-    /// Build both did-sdk managers over a shared host vault and wire this
-    /// manager as their binding provider.
-    pub async fn from_vault(
-        vault: Arc<dyn KeyVault>,
-        service_state: Arc<dyn SelfIdentityStateStore>,
-        issuer_state: Arc<dyn SelfIdentityStateStore>,
-        registry: Arc<dyn ServiceIdentityRegistry>,
-    ) -> Result<Arc<Self>, ChainSdkError> {
-        let provider_slot = Arc::new(OnceLock::new());
-        let provider = Arc::new(ProviderSlot {
-            provider: Arc::clone(&provider_slot),
-        });
-        let service_dids = Arc::new(
-            SelfIdentityManager::open(
-                Arc::clone(&vault),
-                KeyNamespace::ServiceDid,
-                Some(provider.clone()),
-                service_state,
-            )
-            .await
-            .map_err(crate::did_adapter::map_did_err)?,
-        );
-        let issuer_dids = Arc::new(
-            SelfIdentityManager::open(vault, KeyNamespace::IssuerDid, Some(provider), issuer_state)
-                .await
-                .map_err(crate::did_adapter::map_did_err)?,
-        );
-        let manager = Arc::new(Self {
-            service_dids,
-            issuer_dids,
-            registry,
-        });
-        let provider_handle: Arc<dyn SelfIdentityBindingProvider> = manager.clone();
-        let weak: Weak<dyn SelfIdentityBindingProvider> = Arc::downgrade(&provider_handle);
-        provider_slot
-            .set(weak)
-            .map_err(|_| ChainSdkError::ConfigError("binding provider slot already set".into()))?;
-        Ok(manager)
+/// Validate that the DID document publishes `verification_method` for `service_id`, that the
+/// method controller is `service_id`, and that the method is in the relationship required by
+/// `role` (`authentication` for service, `assertionMethod` for issuer).
+pub fn verify_service_did_web_method<'a>(
+    document: &'a DidDocument,
+    service_id: &str,
+    verification_method: &str,
+    role: ServiceRole,
+) -> Result<&'a crate::VerificationMethod, ChainSdkError> {
+    validate_verification_method(service_id, verification_method)?;
+    if document.id != service_id {
+        return Err(ChainSdkError::ServiceIdentityBindingInvalid(format!(
+            "did:web document id {} does not match ServiceID {service_id}",
+            document.id
+        )));
     }
-
-    /// Construct the runtime manager with ServiceDID and IssuerDID did-sdk managers.
-    pub fn new(
-        service_dids: Arc<SelfIdentityManager>,
-        issuer_dids: Arc<SelfIdentityManager>,
-        registry: Arc<dyn ServiceIdentityRegistry>,
-    ) -> Result<Self, ChainSdkError> {
-        if service_dids.namespace() != KeyNamespace::ServiceDid {
-            return Err(ChainSdkError::ConfigError(
-                "ServiceIdentityManager requires a ServiceDid self-identity manager".into(),
-            ));
-        }
-        if issuer_dids.namespace() != KeyNamespace::IssuerDid {
-            return Err(ChainSdkError::ConfigError(
-                "ServiceIdentityManager requires an IssuerDid self-identity manager".into(),
-            ));
-        }
-        Ok(Self {
-            service_dids,
-            issuer_dids,
-            registry,
-        })
-    }
-
-    /// Read a service identity record for discovery/admin; not for authorization.
-    pub async fn service_identity(
-        &self,
-        service_id: &str,
-    ) -> Result<ServiceIdentity, ChainSdkError> {
-        self.registry.service_identity(service_id).await
-    }
-
-    /// Authenticated service-identity read for authorization decisions.
-    pub async fn service_identity_for_verification(
-        &self,
-        service_id: &str,
-    ) -> Result<ServiceIdentity, ChainSdkError> {
-        self.registry
-            .service_identity_for_verification(service_id)
-            .await
-    }
-
-    /// Active ServiceDID bindings.
-    pub async fn active_service_dids(
-        &self,
-        service_id: &str,
-    ) -> Result<Vec<ServiceDidBinding>, ChainSdkError> {
-        let identity = self
-            .registry
-            .service_identity_for_verification(service_id)
-            .await?;
-        if identity.state != ServiceIdentityState::Active {
-            return Ok(Vec::new());
-        }
-        let now = now_unix();
-        Ok(identity
-            .service_dids
-            .into_iter()
-            .filter(|binding| {
-                binding.role == ServiceDidRole::Service
-                    && binding.state == ServiceDidState::Active
-                    && binding.is_valid_at(now)
-            })
-            .collect())
-    }
-
-    /// Current issuer binding.
-    pub async fn issuer_did(
-        &self,
-        service_id: &str,
-    ) -> Result<Option<ServiceDidBinding>, ChainSdkError> {
-        let identity = self
-            .registry
-            .service_identity_for_verification(service_id)
-            .await?;
-        if identity.state != ServiceIdentityState::Active {
-            return Ok(None);
-        }
-        let now = now_unix();
-        Ok(identity
-            .issuer_did
-            .filter(|binding| binding.state == ServiceDidState::Active && binding.is_valid_at(now)))
-    }
-
-    /// Verify a JSON credential and the registry's authority/revocation state.
-    pub async fn verify_service_binding(
-        &self,
-        service_id: &str,
-        did: &str,
-        credential: &[u8],
-    ) -> Result<ServiceBindingVerification, ChainSdkError> {
-        let parsed: SelfIdentityBinding = serde_json::from_slice(credential).map_err(|error| {
-            ChainSdkError::ServiceIdentityBindingInvalid(format!("credential JSON: {error}"))
+    let method = document
+        .verification_methods
+        .iter()
+        .find(|method| method.id == verification_method)
+        .ok_or_else(|| {
+            ChainSdkError::ServiceIdentityBindingInvalid(format!(
+                "verification method not found in did:web document: {verification_method}"
+            ))
         })?;
-        if parsed.service_id != service_id || parsed.subject_did != did {
-            return Err(ChainSdkError::ServiceIdentityBindingInvalid(
-                "credential service_id/subject_did does not match request".into(),
-            ));
-        }
-        parsed.verify_signature()?;
-        if !parsed.is_valid_at(now_unix()) {
-            return Err(ChainSdkError::ServiceIdentityBindingInvalid(
-                "credential is expired or not yet valid".into(),
-            ));
-        }
-        self.registry.verify_delegation(credential).await
+    if method.controller != service_id {
+        return Err(ChainSdkError::ServiceIdentityBindingInvalid(format!(
+            "verification method controller {} does not match ServiceID {service_id}",
+            method.controller
+        )));
     }
-
-    /// Generate the initial local ServiceDID for a stable ServiceID.
-    pub async fn generate_local_service_did(
-        &self,
-        service_id: &str,
-        label: Option<&str>,
-    ) -> Result<DidSelfIdentity, ChainSdkError> {
-        self.service_dids
-            .create(service_id, label)
-            .await
-            .map_err(|error| {
-                ChainSdkError::SignerUnavailable(format!("local ServiceDID generation: {error}"))
-            })
+    let relationship = match role {
+        ServiceRole::Service => &document.authentication,
+        ServiceRole::Issuer => &document.assertion_method,
+    };
+    if !relationship
+        .iter()
+        .any(|entry| entry == verification_method)
+    {
+        return Err(ChainSdkError::ServiceIdentityBindingInvalid(format!(
+            "verification method {verification_method} is not in {}",
+            role.relationship()
+        )));
     }
-
-    /// Generate the initial local IssuerDID for a stable ServiceID.
-    pub async fn generate_local_issuer_did(
-        &self,
-        service_id: &str,
-        label: Option<&str>,
-    ) -> Result<DidSelfIdentity, ChainSdkError> {
-        self.issuer_dids
-            .create(service_id, label)
-            .await
-            .map_err(|error| {
-                ChainSdkError::SignerUnavailable(format!("local IssuerDID generation: {error}"))
-            })
+    if method.public_key_bytes.len() != 32 {
+        return Err(ChainSdkError::ServiceIdentityBindingInvalid(format!(
+            "verification method {verification_method} does not carry an Ed25519 public key"
+        )));
     }
-
-    /// Rotate the local ServiceDID without changing the stable ServiceID.
-    pub async fn rotate_local_service_did(
-        &self,
-        service_id: &str,
-    ) -> Result<DidSelfIdentity, ChainSdkError> {
-        self.service_dids.rotate(service_id).await.map_err(|error| {
-            ChainSdkError::SignerUnavailable(format!("local ServiceDID rotation: {error}"))
-        })
-    }
-
-    /// Rotate the local IssuerDID without changing the stable ServiceID.
-    pub async fn rotate_local_issuer_did(
-        &self,
-        service_id: &str,
-    ) -> Result<DidSelfIdentity, ChainSdkError> {
-        self.issuer_dids.rotate(service_id).await.map_err(|error| {
-            ChainSdkError::SignerUnavailable(format!("local IssuerDID rotation: {error}"))
-        })
-    }
-
-    /// Explicitly adopt an existing ServiceDID key under a stable ServiceID.
-    pub async fn adopt_local_service_did_key(
-        &self,
-        service_id: &str,
-        key_id: &KeyId,
-        label: Option<&str>,
-    ) -> Result<DidSelfIdentity, ChainSdkError> {
-        self.service_dids
-            .adopt_key(service_id, key_id, label)
-            .await
-            .map_err(|error| {
-                ChainSdkError::SignerUnavailable(format!("local ServiceDID adoption: {error}"))
-            })
-    }
-
-    /// Explicitly adopt an existing IssuerDID key under a stable ServiceID.
-    pub async fn adopt_local_issuer_did_key(
-        &self,
-        service_id: &str,
-        key_id: &KeyId,
-        label: Option<&str>,
-    ) -> Result<DidSelfIdentity, ChainSdkError> {
-        self.issuer_dids
-            .adopt_key(service_id, key_id, label)
-            .await
-            .map_err(|error| {
-                ChainSdkError::SignerUnavailable(format!("local IssuerDID adoption: {error}"))
-            })
-    }
-
-    /// Read binding views through the wired did-sdk provider.
-    pub async fn local_bindings(
-        &self,
-        self_id: &str,
-    ) -> Result<Vec<SelfIdentityBindingView>, ChainSdkError> {
-        self.service_dids
-            .bindings(self_id)
-            .await
-            .map_err(crate::did_adapter::map_did_err)
-    }
-
-    /// Verify a local binding through the wired did-sdk provider.
-    pub async fn local_verify_binding(
-        &self,
-        self_id: &str,
-        did: &str,
-        credential: &[u8],
-    ) -> Result<SelfIdentityBindingVerification, ChainSdkError> {
-        self.service_dids
-            .verify_binding(self_id, did, credential)
-            .await
-            .map_err(crate::did_adapter::map_did_err)
-    }
+    Ok(method)
 }
 
-#[async_trait]
-impl SelfIdentityBindingProvider for ServiceIdentityManager {
-    async fn bindings(
-        &self,
-        self_id: &str,
-    ) -> Result<Vec<SelfIdentityBindingView>, did_sdk::DidSdkError> {
-        let identity = self
-            .registry
-            .service_identity(self_id)
-            .await
-            .map_err(map_to_did_error)?;
-        if identity.state != ServiceIdentityState::Active {
-            return Ok(Vec::new());
-        }
-        let now = now_unix();
-        let mut bindings: Vec<SelfIdentityBindingView> = identity
-            .service_dids
-            .into_iter()
-            .filter(|binding| binding.state == ServiceDidState::Active && binding.is_valid_at(now))
-            .map(to_binding_view)
-            .collect();
-        if let Some(issuer) = identity.issuer_did {
-            if issuer.state == ServiceDidState::Active && issuer.is_valid_at(now) {
-                bindings.push(to_binding_view(issuer));
-            }
-        }
-        Ok(bindings)
+/// Verify a service role binding against the attested identity and the live did:web document.
+///
+/// The identity must be active, contain an active binding for the exact
+/// `(verification_method, role, scope)` triple valid at `now`, and the document must publish that
+/// method with controller `service_id` in the relationship required by `role`.
+pub fn verify_service_role_binding(
+    identity: &ServiceIdentity,
+    document: &DidDocument,
+    verification_method: &str,
+    role: ServiceRole,
+    scope: Option<&str>,
+    now: u64,
+) -> Result<ServiceRoleBinding, ChainSdkError> {
+    validate_service_id(&identity.service_id)?;
+    validate_service_role_scope(role, scope)?;
+    if identity.state != ServiceIdentityState::Active {
+        return Err(ChainSdkError::ServiceIdentityBindingInvalid(
+            "service identity is not active".into(),
+        ));
     }
-
-    async fn verify_binding(
-        &self,
-        self_id: &str,
-        did: &str,
-        credential: &[u8],
-    ) -> Result<SelfIdentityBindingVerification, did_sdk::DidSdkError> {
-        let result = self
-            .verify_service_binding(self_id, did, credential)
-            .await
-            .map_err(map_to_did_error)?;
-        Ok(SelfIdentityBindingVerification {
-            valid: result.valid,
-            reason: result.reason,
-        })
-    }
+    let binding = identity
+        .find_active_role_binding(verification_method, role, scope, now)
+        .cloned()
+        .ok_or_else(|| {
+            ChainSdkError::ServiceIdentityBindingInvalid(
+                "no active role binding matches verification_method/role/scope".into(),
+            )
+        })?;
+    verify_service_did_web_method(document, &identity.service_id, verification_method, role)?;
+    Ok(binding)
 }
 
-fn to_binding_view(binding: ServiceDidBinding) -> SelfIdentityBindingView {
-    SelfIdentityBindingView {
-        self_id: binding.service_id,
-        did: binding.did,
-        role: match binding.role {
-            ServiceDidRole::Service => "service",
-            ServiceDidRole::Issuer => "issuer",
-        }
-        .to_string(),
-        valid_until: binding.valid_until,
-        epoch: binding.epoch,
+/// Verify an action signature against the active role binding and did:web method.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_service_role_signature(
+    identity: &ServiceIdentity,
+    document: &DidDocument,
+    verification_method: &str,
+    role: ServiceRole,
+    scope: Option<&str>,
+    now: u64,
+    payload: &[u8],
+    signature: &[u8],
+) -> Result<ServiceRoleBinding, ChainSdkError> {
+    let binding =
+        verify_service_role_binding(identity, document, verification_method, role, scope, now)?;
+    let method =
+        verify_service_did_web_method(document, &identity.service_id, verification_method, role)?;
+    let mut public_key = [0u8; 32];
+    public_key.copy_from_slice(&method.public_key_bytes);
+    if !did_sdk::keyvault_core::crypto::ed25519::verify(&public_key, payload, signature) {
+        return Err(ChainSdkError::ServiceIdentityBindingInvalid(
+            "service role signature verification failed".into(),
+        ));
     }
+    Ok(binding)
 }
 
-fn map_to_did_error(error: ChainSdkError) -> did_sdk::DidSdkError {
-    match error {
-        ChainSdkError::ServiceIdentityNotFound(message) => {
-            did_sdk::DidSdkError::SelfIdentityNotFound(message)
-        }
-        ChainSdkError::ServiceIdentityBindingInvalid(message) => {
-            did_sdk::DidSdkError::InvalidArgument(message)
-        }
-        ChainSdkError::ChainUnavailable(message) => {
-            did_sdk::DidSdkError::BackendUnavailable(message)
-        }
-        _ => did_sdk::DidSdkError::SelfIdentityBindingInvalid,
-    }
-}
-
-/// Issuer runtime role (D4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IssuerInstanceRole {
-    /// Local leader holds/uses IssuerDID.
-    Leader,
-    /// Follower must forward and must not hold IssuerDID keys.
-    Follower,
-}
-
-/// Issuer runtime instance description.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IssuerInstance {
-    /// Service ID.
+/// Stateless service signer: the ServiceID method, role and scope it may sign for.
+///
+/// No local active/inactive ServiceDID state is kept. Every [`ServiceSigner::sign`] call
+/// re-resolves the live `did:web` document and reads the attested registry identity before
+/// the KeyVault is asked to sign.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceSigner {
+    /// Stable `did:web` ServiceID.
     pub service_id: String,
-    /// IssuerDID.
-    pub issuer_did: String,
-    /// Leader/follower role.
-    pub role: IssuerInstanceRole,
-    /// Fencing epoch.
-    pub epoch: u64,
+    /// KeyVault key holding the Ed25519 private key for this method.
+    pub key_id: KeyId,
+    /// Full verification method DID URL (fragment included).
+    pub verification_method: String,
+    /// Authorized role.
+    pub role: ServiceRole,
+    /// Authorized business scope (`None` for the service role).
+    pub scope: Option<String>,
 }
 
-/// Target issuer signing/forwarding interface (D4; runtime implementation follows).
-#[async_trait]
-pub trait IssuerSigner: Send + Sync {
-    /// Sign an issuer payload, locally (leader) or via the configured forwarder (follower).
-    async fn sign_issuer_payload(
+impl ServiceSigner {
+    /// Build a signer description and validate ServiceID/method/role/scope shape.
+    pub fn new(
+        service_id: impl Into<String>,
+        key_id: KeyId,
+        verification_method: impl Into<String>,
+        role: ServiceRole,
+        scope: Option<String>,
+    ) -> Result<Self, ChainSdkError> {
+        let service_id = service_id.into();
+        let verification_method = verification_method.into();
+        validate_service_id(&service_id)?;
+        validate_verification_method(&service_id, &verification_method)?;
+        validate_service_role_scope(role, scope.as_deref())?;
+        Ok(Self {
+            service_id,
+            key_id,
+            verification_method,
+            role,
+            scope,
+        })
+    }
+
+    /// Sign `payload` after validating the live role binding and did:web relationship.
+    ///
+    /// Fails closed if the registry identity is missing/not active, the binding is
+    /// revoked/expired/not matching, the DID document method is missing or in the wrong
+    /// relationship, or the KeyVault signature does not verify against the published key.
+    pub async fn sign(
         &self,
-        service_id: &str,
+        vault: &dyn KeyVault,
+        registry: &dyn ServiceIdentityRegistry,
+        resolver: &dyn ServiceDidWebResolver,
         payload: &[u8],
-    ) -> Result<Vec<u8>, ChainSdkError>;
+    ) -> Result<Ed25519Signature, ChainSdkError> {
+        let now = now_unix();
+        let identity = registry
+            .service_identity_for_verification(&self.service_id)
+            .await?;
+        let document = resolver.resolve_service_document(&self.service_id).await?;
+        verify_service_role_binding(
+            &identity,
+            &document,
+            &self.verification_method,
+            self.role,
+            self.scope.as_deref(),
+            now,
+        )?;
+        let signature = vault
+            .sign(&self.key_id, payload)
+            .await
+            .map_err(crate::error::map_vault_err)?;
+        verify_service_role_signature(
+            &identity,
+            &document,
+            &self.verification_method,
+            self.role,
+            self.scope.as_deref(),
+            now,
+            payload,
+            &signature.0,
+        )?;
+        Ok(Ed25519Signature(signature.0))
+    }
 }
 
 /// HA/client binding state (frozen; not implemented in this delivery).
@@ -858,12 +536,12 @@ pub enum ServiceBindingState {
     Revoked,
 }
 
-/// Frozen HA ServiceDID instance binding (not implemented).
+/// Frozen service instance binding (not implemented).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceInstanceBinding {
     /// Service ID.
     pub service_id: String,
-    /// ServiceDID.
+    /// Verification method DID URL for this instance.
     pub service_did: String,
     /// Binding state.
     pub state: ServiceBindingState,
@@ -878,12 +556,45 @@ pub struct ClientServiceBinding {
     pub client_id: String,
     /// Service ID.
     pub service_id: String,
-    /// Instance ServiceDID.
+    /// Instance verification method DID URL.
     pub instance_service_did: String,
     /// Binding state.
     pub state: ServiceBindingState,
     /// Session epoch.
     pub session_epoch: u64,
+}
+
+fn is_private_did_web_host(host: &str) -> bool {
+    let normalized = host.to_ascii_lowercase();
+    if normalized == "localhost" || normalized.ends_with(".localhost") {
+        return true;
+    }
+    let literal = normalized
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(normalized.as_str());
+    literal
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| match address {
+            std::net::IpAddr::V4(ip) => {
+                ip.is_private()
+                    || ip.is_loopback()
+                    || ip.is_link_local()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.is_broadcast()
+            }
+            std::net::IpAddr::V6(ip) => {
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || (ip.segments()[0] & 0xfe00) == 0xfc00
+                    || (ip.segments()[0] & 0xffc0) == 0xfe80
+                    || ip
+                        .to_ipv4_mapped()
+                        .is_some_and(|ip| ip.is_private() || ip.is_loopback() || ip.is_link_local())
+            }
+        })
 }
 
 fn now_unix() -> u64 {

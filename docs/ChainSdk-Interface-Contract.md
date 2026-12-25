@@ -39,7 +39,7 @@ There is one did-sdk base for both user-side and service-side use. chain-sdk is 
 | Anchor evidence types (`AnchorRecord`, `AnchorSubject`, `AnchorType`, `AnchorProfileClass`, `AnchorProof`, `AttestedAnchor`), G8 attestation verification, anchor lifecycle/VC-binding checks and `TrustAnchorStore` | did-sdk; chain-sdk re-exports the types and delegates verification |
 | Anchor and participant reads/writes, self-management, chain DID-record resolution, assertion signing, event subscription | chain-sdk |
 | VC selective-disclosure issuance/verification coordination with chain anchors, issuer authorization and credential status | chain-sdk (delegating the VC/SD mechanics to did-sdk) |
-| Service DIDs (`ServiceDID`/`IssuerDID`) and binding records; local DID lifecycle and state | did-sdk `SelfIdentityManager`, exposed through chain-sdk `LocalServiceIdentity`/`ServiceIdentityManager` |
+| ServiceID (`did:web`) role bindings and stateless service signing | chain-sdk `ServiceIdentity` / `ServiceRoleBinding` / `ServiceSigner`; ServiceID DID documents are resolved, never stored |
 | Service-registry state | consumed by chain-sdk; registry administration is outside this API |
 | Private keys | `keyvault-core`; chain-sdk selects `KeyId`s and enforces namespaces |
 | Anchor-attestation signer | external service-side key; chain-sdk pins its `did:key` as `attestation_trust_root` and delegates proof verification to did-sdk |
@@ -62,7 +62,7 @@ There is one did-sdk base for both user-side and service-side use. chain-sdk is 
 
 `SdkRole` is a local runtime capability selection, not a Principal class and not a W3C
 Credential issuer/verifier role. `ChainRole` below is registry data about a Participant;
-`ServiceDidRole` is a binding role. The context of each Role is defined in the trust model.
+`ServiceRole` is a service verification role (`service` or `issuer`). The context of each Role is defined in the trust model.
 
 ### 2.2 Chain-derived role: `ChainRole`
 
@@ -359,8 +359,8 @@ becomes `DisclosureMissing`.
 |---|---|---|---|
 | `chain-account/` | sr25519 | Issuer's configured `key_vault.keys.operator`; Centralized write-body signing (and any chain-account protocol work) | `keys::sign_extrinsic` |
 | `participant-did/` | ed25519 | Issuer's configured `key_vault.keys.participant_did`; participant assertion and VC issuer signing | `keys::sign_participant_assertion_inner` |
-| `issuer-did/` | ed25519 | allowed as the configured `participant_did`; managed as the `IssuerDID` identity by did-sdk `SelfIdentityManager` | same assertion entry point; did-sdk for identity lifecycle |
-| `service-did/` | ed25519 | `ServiceDID` identity managed by did-sdk `SelfIdentityManager` through `LocalServiceIdentity` | did-sdk identity lifecycle |
+| `issuer-did/` | ed25519 | allowed as the configured `participant_did`; can hold an issuer verification-method key referenced by a `ServiceSigner` | same assertion entry point (participant) or `ServiceSigner::sign` |
+| `service-did/` | ed25519 | KeyVault key referenced by a stateless `ServiceSigner` verification method | `ServiceSigner::sign` |
 
 `keys::sign_extrinsic` and `keys::sign_participant_assertion_inner` validate the namespace prefix **before** calling the vault and return `KeyNamespaceViolation` on mismatch; `keyvault-core` independently validates namespace and algorithm. Their return types (`Sr25519Signature` versus `Ed25519Signature`) prevent mixing at the type level. `validate_configured_keys` is public and performs the same configured-prefix checks.
 
@@ -468,61 +468,53 @@ Mock and Centralized implement the same trait and role gates and must agree on t
 
 ### 6.1 Service identity types and consumption
 
-`ServiceKind` is `BaseGateway`, `AdvancedPlatform`, or `ChainOwner` (wire values snake_case); `ServiceKind::scope_kind` maps them to `system`, `platform`, and `chain_owner` respectively. `ServiceDidRole` is `Service` or `Issuer`; `ServiceDidState` is `Active`, `Revoked`, or `Expired`; `ServiceIdentityState` is `Active`, `Suspended`, or `Revoked`.
+`ServiceKind` is `BaseGateway`, `AdvancedPlatform`, or `ChainOwner` (wire values snake_case); `ServiceKind::scope_kind` maps them to `system`, `platform`, and `chain_owner` respectively. `ServiceRole` is `Service` or `Issuer`; `ServiceRoleBindingState` is `Active`, `Revoked`, or `Expired`; `ServiceIdentityState` is `Active`, `Suspended`, or `Revoked`. A ServiceID is a stable, canonical, bare `did:web` DID (no fragment). `ServiceRole` maps to a DID-document verification relationship: `service` → `authentication`, `issuer` → `assertionMethod`.
 
 | Type | Fields |
 |---|---|
-| `ServiceDidBinding` | `service_id`, `did`, `role`, `state`, `authority` (SS58), `epoch`, `valid_from`, `valid_until: Option<u64>` |
-| `ServiceIdentity` | `service_id`, `service_kind`, `service_dids: Vec<ServiceDidBinding>`, `issuer_did: Option<ServiceDidBinding>`, `state` |
+| `ServiceRoleBinding` | `verification_method` (full DID URL), `role: ServiceRole`, `scope: Option<String>`, `state: ServiceRoleBindingState`, `authority` (SS58), `epoch`, `valid_from`, `valid_until: Option<u64>` |
+| `ServiceIdentity` | `service_id`, `service_kind`, `role_bindings: Vec<ServiceRoleBinding>`, `state` |
 | `ServiceBindingVerification` | `valid: bool`, `reason: Option<String>` |
-| `SelfIdentityBinding` | `version: u8`, `binding_id`, `service_id`, `subject_did`, `subject_kind`, `roles: Vec<String>`, `scope_kind`, `scope_id`, `authority_kind`, `authority`, `issued_at`, `valid_from`, `valid_until: Option<u64>`, `epoch`, `signature` |
+| `ServiceSigner` | `service_id`, `key_id: KeyId`, `verification_method`, `role: ServiceRole`, `scope: Option<String>` |
+| `VerificationMethod` | `id`, `controller`, `public_key_bytes` |
+
+`DidDocument` has `id`, `verification_methods`, `authentication`, and `assertion_method` (JSON
+`assertionMethod`). `service_id` uniquely owns its role bindings. `role_bindings` are keyed by the
+full `verification_method` DID URL; several active entries may share one role/scope during a key
+rotation overlap (new method + new binding; a method id is never reused to replace a key). `scope`
+is the explicit business scope: `None` for `service`, non-empty for `issuer`.
 
 Service-identity APIs:
 
 | API | Purpose |
 |---|---|
-| `LocalServiceIdentity::open(vault, service_state, issuer_state)` | Opens did-sdk `SelfIdentityManager`s for `service-did/` and `issuer-did/` over the host vault and state stores |
-| `LocalServiceIdentity::{generate_service_did(service_id, label), generate_issuer_did(service_id, label), rotate_service_did(service_id), rotate_issuer_did(service_id), list_service_dids, list_issuer_dids, find_active_service_did, find_active_issuer_did, adopt_service_did_key(service_id, key_id, label), adopt_issuer_did_key(service_id, key_id, label)}` | Local DID lifecycle helpers using stable ServiceID as self_id; explicit key adoption, no implicit import, and no registry write |
-| `ServiceIdentityManager::new(service_dids, issuer_dids, registry)` | Runtime manager over two did-sdk identity managers; requires the correct namespaces |
-| `ServiceIdentityManager::from_vault(vault, service_state, issuer_state, registry)` | Opens both managers and wires the manager as their `SelfIdentityBindingProvider` |
-| `ServiceIdentityManager::{service_identity, active_service_dids, issuer_did}` | Read registry state; active filters require service state `Active`, binding state `Active`, role match, and current validity |
-| `ServiceIdentityManager::{verify_service_binding, local_bindings, local_verify_binding}` | Parse/verify a binding credential and its registry state; read/verify local bindings through did-sdk |
-| `ServiceIdentityManager::{generate_local_service_did(service_id, label), generate_local_issuer_did(service_id, label), rotate_local_service_did(service_id), rotate_local_issuer_did(service_id), adopt_local_service_did_key(service_id, key_id, label), adopt_local_issuer_did_key(service_id, key_id, label)}` | Generate/rotate local DIDs under stable ServiceID or explicitly adopt one existing key; no registry write |
-| `ServiceIdentityRegistry` | discovery `service_identity(service_id)`, attested `service_identity_attested(service_id, nonce)`, authenticated `service_identity_for_verification(service_id)`, and `verify_delegation(credential)` used by the manager |
-| `IssuerInstanceRole`, `IssuerInstance`, `IssuerSigner` | Integration types for an issuer instance; chain-sdk declares them but implements no leader election, fencing, forwarding, or issuer-signing transport |
-| `ServiceBindingState`, `ServiceInstanceBinding`, `ClientServiceBinding` | Declared binding types that are not used by the current runtime |
+| `ServiceIdentityRegistry` | discovery `service_identity(service_id)`, attested `service_identity_attested(service_id, nonce)`, authenticated `service_identity_for_verification(service_id)`, and `verify_delegation(credential)` |
+| `ServiceDidWebResolver` | resolve the live did:web document for a ServiceID; `ChainDidWebResolver` implements it |
+| `ServiceIdentity::{active_role_bindings, find_active_role_binding}` | filter active bindings by state and validity; exact match on verification method, role and scope |
+| `ServiceSigner::new(service_id, key_id, verification_method, role, scope)` | validate canonical ServiceID/method/role/scope shape; no local DID state |
+| `ServiceSigner::sign(vault, registry, resolver, payload)` | resolve document + read attested identity, validate the active role binding and did:web relationship, then sign and verify against the published method key |
+| `validate_service_id`, `validate_verification_method`, `validate_service_role_scope` | canonical ServiceID, method-under-ServiceID, and role/scope shape validation |
+| `verify_service_did_web_method(document, service_id, verification_method, role)` | document id, method existence, controller, relationship, and Ed25519 key-shape check |
+| `verify_service_role_binding(identity, document, verification_method, role, scope, now)` | active identity/binding + document relationship check |
+| `verify_service_role_signature(identity, document, verification_method, role, scope, now, payload, signature)` | role binding + relationship + Ed25519 action signature check |
+| `ServiceBindingState`, `ServiceInstanceBinding`, `ClientServiceBinding` | declared binding types that are not used by the current runtime |
 
-- `ServiceIdentityManager::verify_service_binding(service_id, did, credential)` parses the JSON credential, rejects mismatched `service_id`/`subject_did`, validates the signature and time window, then delegates to the registry. Invalid JSON/fields/signature/time yield `ServiceIdentityBindingInvalid`. `CentralizedChainSdk` implements the registry: it reads the service identity from the chain service and checks active service state, binding scope, registered DID, role, authority, epoch, and validity; mismatches return `valid = false` with a reason. `ServiceIdentityNotFound` is returned for an unknown service.
-- Local ServiceDID/IssuerDID generation, rotation and adoption require a non-empty stable ServiceID; an empty ServiceID is rejected and there is no local fallback to a DID-derived identity.
-- Local `SelfIdentity` records use the stable ServiceID as `self_id`; `active_did` is the current rotatable ServiceDID or IssuerDID. The did-sdk `SelfIdentityBindingProvider` is queried with that stable ServiceID. `ServiceIdentityBinding` fields and registry semantics are unchanged. No ID=DID local-state compatibility is provided; old did-sdk SelfIdentity state must be recreated (and the service re-registered/adopted as needed).
-- Service-registry administration (registration, revocation, and authority changes) is outside chain-sdk; the manager reads and verifies what the registry provides.
+`CentralizedChainSdk::verify_delegation(credential)` parses a did-sdk
+`ServiceIdentityBinding` (profile `credential.service-identity-binding/v2`, claims normalized to
+`service_id`, `verification_method`, `role`, `scope`, authority, epoch and validity), verifies its
+proofs, reads the attested service identity, and matches an active role binding on
+verification method/role/scope plus authority/epoch/validity. Mismatches return `valid = false` with
+a reason; malformed credentials/signatures return `ServiceIdentityBindingInvalid`.
 
-In trust-model terms, `ServiceID` is the stable Service/Principal identifier; `ServiceDID` and
-`IssuerDID` are current key expressions. `ServiceIdentity` and service-binding records are
-authority state; `SelfIdentityBinding` is a non-W3C Credential verified by the registry; G8
-attestations are Proofs over those records, not Credentials. Chain-sdk does not become a
-Principal or authority by verifying them.
+`ServiceIdentity` records, role bindings, and `ServiceIdentityBinding` credentials are authority
+state; did:web documents only publish keys and verification relationships. A service with zero
+active role bindings cannot sign. A Host is runtime-selected: neither the DID document nor a role
+binding records a Host; Host authorization remains the Service HostBinding + HostExecutionProof
+layer.
 
-`SelfIdentityBinding` is the service-binding credential. Its canonical preimage is:
-
-```text
-SelfIdentityBinding-v1
-{binding_id}
-{service_id}
-{subject_did}
-{subject_kind}
-{roles}
-{scope_kind}
-{scope_id}
-{authority_kind}
-{authority}
-{issued_at}
-{valid_from}
-{valid_until}
-{epoch}
-```
-
-The fields are joined by `\n` and the preimage ends with a trailing `\n`; `valid_until` is written as `0` when absent, and `roles` is comma-joined. Verification enforces version 1, `authority_kind = "chain_account"`, `subject_kind` in `service_did`/`issuer_did`, `scope_kind` in `system`/`platform`/`chain_owner`, no line breaks in textual fields, non-empty roles containing no commas or line breaks, a valid SS58 authority, and a valid Sr25519 signature over the preimage. The credential's `signature` field is that signature encoded as hex (produced lowercase).
+Service-registry administration (registration, role binding, revocation, and authority changes)
+is outside chain-sdk; the stateless signer/verification helpers only read and verify what the
+registry provides. chain-sdk keeps no local ServiceDID/IssuerDID active or inactive history.
 
 ### 6.2 Anchor attestation
 
@@ -740,6 +732,6 @@ Defaults include `mode = "mock"`, `role = "verifier"`, `participant_id = 0`, `ca
 ## 10. Conformance and change control
 
 - This document is the single normative source for chain-sdk's public interface; code comments and examples must not be read as extending it. did-sdk mechanics are governed by the did-sdk contract.
-- Any change to public traits, data types, error variants, configuration keys/environment variables, canonical JSON, attestation formats, the self-identity binding preimage, role/capability gates, or trust-root policy must update this document, the implementation, and the tests together.
+- Any change to public traits, data types, error variants, configuration keys/environment variables, canonical JSON, attestation formats, the ServiceIdentityBinding profile/preimage, role/capability gates, or trust-root policy must update this document, the implementation, and the tests together.
 - Conformance is exercised by the repository's tests (including Mock/Centralized consistency, role and capability gates, key namespaces, vault injection, shared Mock state, SD issuance/verification, credential status, attestation verification, service identity, and did-sdk hash parity). Write-signature vectors are in `tests/fixtures/centralized_wire.json`.
 - did-sdk owns the VC/SD/VP, keyvault and anchor-evidence verification mechanics; where this document names them it defers to the did-sdk contract, and chain-sdk tests assert byte parity and shared-verifier behavior rather than redefining those formats.

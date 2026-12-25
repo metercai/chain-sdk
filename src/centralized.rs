@@ -1198,27 +1198,43 @@ impl crate::service_identity::ServiceIdentityRegistry for CentralizedChainSdk {
         credential: &[u8],
     ) -> Result<crate::service_identity::ServiceBindingVerification, ChainSdkError> {
         use crate::service_identity::{
-            SelfIdentityBinding, ServiceBindingVerification, ServiceDidRole, ServiceDidState,
-            ServiceIdentityState,
+            ServiceBindingVerification, ServiceIdentityState, ServiceRole,
+            validate_service_role_scope, validate_verification_method,
         };
 
-        let binding: SelfIdentityBinding = serde_json::from_slice(credential).map_err(|error| {
+        let binding: crate::did_sdk::ServiceIdentityBinding = serde_json::from_slice(credential)
+            .map_err(|error| {
+                ChainSdkError::ServiceIdentityBindingInvalid(format!("credential: {error}"))
+            })?;
+        binding.verify_proofs().map_err(|error| {
             ChainSdkError::ServiceIdentityBindingInvalid(format!("credential: {error}"))
         })?;
-        binding.verify_signature()?;
-        if !binding.is_valid_at(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_secs())
-                .unwrap_or(0),
-        ) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        if !binding.is_active_at(now) {
             return Ok(ServiceBindingVerification {
                 valid: false,
                 reason: Some("credential is expired or not yet valid".into()),
             });
         }
+        let claims = &binding.claims;
+        let role = ServiceRole::parse(&claims.role).ok_or_else(|| {
+            ChainSdkError::ServiceIdentityBindingInvalid(format!(
+                "unsupported service role: {}",
+                claims.role
+            ))
+        })?;
+        validate_verification_method(&claims.service_id, &claims.verification_method)?;
+        validate_service_role_scope(role, claims.scope.as_deref())?;
+        if claims.authority_kind != "chain_account" {
+            return Err(ChainSdkError::ServiceIdentityBindingInvalid(
+                "authority_kind must be chain_account".into(),
+            ));
+        }
         let identity = self
-            .service_identity_for_verification(&binding.service_id)
+            .service_identity_for_verification(&claims.service_id)
             .await?;
         if identity.state != ServiceIdentityState::Active {
             return Ok(ServiceBindingVerification {
@@ -1226,54 +1242,27 @@ impl crate::service_identity::ServiceIdentityRegistry for CentralizedChainSdk {
                 reason: Some("service is not active".into()),
             });
         }
-        if binding.scope_id != identity.service_id
-            || binding.scope_kind != identity.service_kind.scope_kind()
-        {
-            return Ok(ServiceBindingVerification {
-                valid: false,
-                reason: Some("binding scope does not match the service".into()),
-            });
-        }
-        let role = match binding.subject_kind.as_str() {
-            "issuer_did" => ServiceDidRole::Issuer,
-            "service_did" => ServiceDidRole::Service,
-            _ => {
-                return Ok(ServiceBindingVerification {
-                    valid: false,
-                    reason: Some("unsupported subject_kind".into()),
-                });
-            }
-        };
-        let matching = if role == ServiceDidRole::Issuer {
-            identity.issuer_did.as_ref()
-        } else {
-            identity
-                .service_dids
-                .iter()
-                .find(|entry| entry.did == binding.subject_did)
-        };
-        let Some(matching) = matching else {
+        let Some(matching) = identity.find_active_role_binding(
+            &claims.verification_method,
+            role,
+            claims.scope.as_deref(),
+            now,
+        ) else {
             return Ok(ServiceBindingVerification {
                 valid: false,
                 reason: Some("binding is not registered".into()),
             });
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
-        let valid = matching.state == ServiceDidState::Active
-            && matching.did == binding.subject_did
-            && matching.role == role
-            && matching.authority == binding.authority
-            && matching.epoch == binding.epoch
-            && matching.is_valid_at(now);
+        let valid = matching.authority == claims.authority
+            && matching.epoch == claims.epoch
+            && matching.valid_from == claims.valid_from
+            && matching.valid_until == claims.valid_until;
         Ok(ServiceBindingVerification {
             valid,
             reason: if valid {
                 None
             } else {
-                Some("binding state/role/authority/epoch mismatch".into())
+                Some("binding authority/epoch/validity mismatch".into())
             },
         })
     }

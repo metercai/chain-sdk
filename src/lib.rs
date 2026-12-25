@@ -88,10 +88,11 @@ pub use sd::{
     SdVerificationReport, SelectiveDisclosure,
 };
 pub use service_identity::{
-    ClientServiceBinding, IssuerInstance, IssuerInstanceRole, IssuerSigner, LocalServiceIdentity,
-    SelfIdentityBinding, ServiceBindingState, ServiceBindingVerification, ServiceDidBinding,
-    ServiceDidRole, ServiceDidState, ServiceIdentity, ServiceIdentityManager,
-    ServiceIdentityRegistry, ServiceIdentityState, ServiceInstanceBinding, ServiceKind,
+    ClientServiceBinding, ServiceBindingState, ServiceBindingVerification, ServiceDidWebResolver,
+    ServiceIdentity, ServiceIdentityRegistry, ServiceIdentityState, ServiceInstanceBinding,
+    ServiceKind, ServiceRole, ServiceRoleBinding, ServiceRoleBindingState, ServiceSigner,
+    validate_service_id, validate_service_role_scope, validate_verification_method,
+    verify_service_did_web_method, verify_service_role_binding, verify_service_role_signature,
 };
 pub use types::{
     AnchorCreateOptions, AnchorProfileClass, AnchorProof, AnchorRecord, AnchorSubject,

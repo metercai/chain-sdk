@@ -186,6 +186,17 @@ pub struct DidDocument {
     pub id: String,
     /// 验证方法列表。
     pub verification_methods: Vec<VerificationMethod>,
+    /// `authentication` verification relationship (service role).
+    #[serde(default)]
+    pub authentication: Vec<String>,
+    /// `assertionMethod` verification relationship (issuer role).
+    #[serde(
+        default,
+        rename = "assertionMethod",
+        alias = "assertion_method",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub assertion_method: Vec<String>,
 }
 
 /// DID 文档中的验证方法。
