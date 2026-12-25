@@ -380,9 +380,9 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
 
     /// Authenticated participant read by id used for authorization decisions.
     ///
-    /// Centralized uses a fresh nonce and verifies the chain-owner attestation
-    /// against `attestation_trust_root`; missing root or invalid proof fails
-    /// closed. Mock uses its trusted in-process state.
+    /// Centralized returns the parsed record from a fresh nonce-bound chain-owner read; the
+    /// caller must verify the raw evidence with did-sdk and the Host trust-roots document
+    /// before an authorization decision. Mock uses its trusted in-process state.
     async fn get_participant_for_verification(
         &self,
         participant_id: u32,
@@ -390,9 +390,9 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
 
     /// Authenticated participant read by DID used by issuer/authorization checks.
     ///
-    /// Centralized uses a fresh nonce and verifies the chain-owner attestation
-    /// against `attestation_trust_root`; missing root or invalid proof fails
-    /// closed. Mock uses its trusted in-process state.
+    /// Centralized returns the parsed record from a fresh nonce-bound chain-owner read; the
+    /// caller must verify the raw evidence with did-sdk and the Host trust-roots document
+    /// before an authorization decision. Mock uses its trusted in-process state.
     async fn get_participant_by_did_for_verification(
         &self,
         did: &str,
