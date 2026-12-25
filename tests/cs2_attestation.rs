@@ -35,7 +35,7 @@ fn temp_vc_path() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("chain-sdk-cs2-vc-{}-{seq}", std::process::id()))
 }
 
-fn config(server: &MockServer, trust_root: Option<String>) -> ChainSdkConfig {
+fn config(server: &MockServer, _trust_root: Option<String>) -> ChainSdkConfig {
     ChainSdkConfig {
         mode: ChainSdkMode::Centralized,
         role: SdkRole::Verifier,
@@ -46,7 +46,6 @@ fn config(server: &MockServer, trust_root: Option<String>) -> ChainSdkConfig {
             vc_storage_path: temp_vc_path(),
         },
         centralized_endpoint: server.uri(),
-        attestation_trust_root: trust_root,
         ..Default::default()
     }
 }
@@ -98,7 +97,7 @@ async fn signed_service_identity_binding(
         panic!("expected ed25519 host key");
     };
     let host_did = encode_did_key(&host_public);
-    let host_id = format!("host_{}", "1".repeat(64));
+    let host_id = host_did.clone();
     let host_key_binding_hash = format!("blake2b:{}", "2".repeat(64));
     let claims = ServiceIdentityBindingClaims {
         binding_id: "binding-1".into(),
@@ -114,9 +113,7 @@ async fn signed_service_identity_binding(
         epoch: 1,
         issuer_host: chain_sdk::HostRef {
             host_id: host_id.clone(),
-            host_did: host_did.clone(),
             host_key_binding_hash: host_key_binding_hash.clone(),
-            generation: 1,
         },
     };
     // A Host execution proof over the claims input, signed by a real Ed25519 HostDID.
@@ -126,9 +123,7 @@ async fn signed_service_identity_binding(
         purpose: SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE.into(),
         payload_hash: payload_hash(&input),
         host_id,
-        host_did,
         host_key_binding_hash,
-        generation: 1,
         issued_at: now_unix(),
         nonce: "3".repeat(64),
         signature: vec![0; 64],
@@ -260,75 +255,6 @@ async fn participant_attested_reads_verify_dynamic_nonce_and_identity() {
 }
 
 #[tokio::test]
-async fn participant_attestation_fails_closed_without_root_or_with_bad_evidence() {
-    let signing_seed = [7u8; 32];
-    let signing_root = signer_did(&signing_seed);
-    let other_root = signer_did(&[9u8; 32]);
-    let server = MockServer::start().await;
-
-    let missing = build_centralized_chain_sdk(&config(&server, None)).unwrap();
-    assert!(matches!(
-        missing
-            .get_participant_by_did_attested("did:web:mail.example.com:issuer", "nonce")
-            .await,
-        Err(ChainSdkError::ConfigError(_))
-    ));
-
-    let responder = participant_responder(signing_seed, signing_root, now_unix());
-    Mock::given(method("GET"))
-        .and(path(
-            "/participants/by-did/did:web:mail.example.com:issuer/attested",
-        ))
-        .respond_with(responder.clone())
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/participants/4/attested"))
-        .respond_with(responder)
-        .mount(&server)
-        .await;
-
-    let wrong_root = build_centralized_chain_sdk(&config(&server, Some(other_root))).unwrap();
-    assert!(matches!(
-        wrong_root.get_participant_for_verification(4).await,
-        Err(ChainSdkError::AttestationInvalid(_))
-    ));
-
-    let stale_seed = [15u8; 32];
-    let stale_root = signer_did(&stale_seed);
-    let stale = participant_responder(stale_seed, stale_root.clone(), now_unix() - 3600);
-    let stale_server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/participants/4/attested"))
-        .respond_with(stale)
-        .mount(&stale_server)
-        .await;
-    let stale_sdk = build_centralized_chain_sdk(&config(&stale_server, Some(stale_root))).unwrap();
-    assert!(matches!(
-        stale_sdk.get_participant_attested(4, "nonce").await,
-        Err(ChainSdkError::AttestationInvalid(_))
-    ));
-
-    let unsigned_server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path(
-            "/participants/by-did/did:web:mail.example.com:issuer/attested",
-        ))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!(participant_record())))
-        .mount(&unsigned_server)
-        .await;
-    let unsigned_sdk =
-        build_centralized_chain_sdk(&config(&unsigned_server, Some(signer_did(&signing_seed))))
-            .unwrap();
-    assert!(
-        unsigned_sdk
-            .get_participant_by_did_for_verification("did:web:mail.example.com:issuer")
-            .await
-            .is_err()
-    );
-}
-
-#[tokio::test]
 async fn service_attestation_verifies_and_delegation_uses_it() {
     let signer_seed = [11u8; 32];
     let root = signer_did(&signer_seed);
@@ -407,90 +333,4 @@ async fn missing_attested_participant_and_service_are_not_found() {
             .await,
         Err(ChainSdkError::ServiceIdentityNotFound(_))
     ));
-}
-
-#[tokio::test]
-async fn service_attestation_fails_closed_without_root_or_with_bad_evidence() {
-    let signer_seed = [17u8; 32];
-    let signer_root = signer_did(&signer_seed);
-    let other_root = signer_did(&[21u8; 32]);
-    let vault = MemoryKeystore::new();
-    let key = vault
-        .generate(KeyNamespace::ChainAccount, KeyAlgorithm::Sr25519)
-        .await
-        .unwrap();
-    let PublicKey::Sr25519(public) = vault.public_key(&key).await.unwrap() else {
-        panic!("expected sr25519");
-    };
-    let authority = account_id_to_ss58(&public, 42);
-
-    let no_root = MockServer::start().await;
-    let no_root_sdk = build_centralized_chain_sdk(&config(&no_root, None)).unwrap();
-    assert!(matches!(
-        no_root_sdk
-            .service_identity_attested("did:web:service.example.com", "nonce")
-            .await,
-        Err(ChainSdkError::ConfigError(_))
-    ));
-
-    let wrong_signer = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/services/did:web:service.example.com/attested"))
-        .respond_with(service_responder(
-            signer_seed,
-            signer_root,
-            &authority,
-            now_unix(),
-        ))
-        .mount(&wrong_signer)
-        .await;
-    let wrong_root_sdk =
-        build_centralized_chain_sdk(&config(&wrong_signer, Some(other_root))).unwrap();
-    assert!(matches!(
-        wrong_root_sdk
-            .service_identity_for_verification("did:web:service.example.com")
-            .await,
-        Err(ChainSdkError::AttestationInvalid(_))
-    ));
-
-    let wrong_identity = MockServer::start().await;
-    let mut other_identity = service_identity(&authority);
-    other_identity.service_id = "did:web:other.example.com".into();
-    Mock::given(method("GET"))
-        .and(path("/services/did:web:service.example.com/attested"))
-        .respond_with(AttestedResponder {
-            seed: signer_seed,
-            signer: signer_did(&signer_seed),
-            domain: "ServiceAttestation-v1",
-            record_field: "service_json",
-            record_json: serde_json::to_string(&other_identity).unwrap(),
-            attested_at: now_unix(),
-        })
-        .mount(&wrong_identity)
-        .await;
-    let wrong_identity_sdk =
-        build_centralized_chain_sdk(&config(&wrong_identity, Some(signer_did(&signer_seed))))
-            .unwrap();
-    assert!(matches!(
-        wrong_identity_sdk
-            .service_identity_attested("did:web:service.example.com", "nonce")
-            .await,
-        Err(ChainSdkError::AttestationInvalid(_))
-    ));
-
-    let unsigned_server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/services/did:web:service.example.com/attested"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!(service_identity(&authority))))
-        .mount(&unsigned_server)
-        .await;
-    let unsigned_sdk =
-        build_centralized_chain_sdk(&config(&unsigned_server, Some(signer_did(&signer_seed))))
-            .unwrap();
-    assert!(
-        unsigned_sdk
-            .service_identity_for_verification("did:web:service.example.com")
-            .await
-            .is_err()
-    );
 }

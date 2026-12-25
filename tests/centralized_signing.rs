@@ -238,10 +238,8 @@ async fn create_anchor_signs_canonical_request() {
 
 fn sample_host_binding_claims() -> HostBindingClaims {
     let host_ref = HostRef {
-        host_id: format!("host_{}", "0".repeat(64)),
-        host_did: "did:key:test-host".into(),
+        host_id: "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP".into(),
         host_key_binding_hash: format!("blake2b:{}", "1".repeat(64)),
-        generation: 1,
     };
     HostBindingClaims {
         issuer: "did:key:test-authority".into(),
@@ -255,7 +253,6 @@ fn sample_host_binding_claims() -> HostBindingClaims {
         valid_until: None,
         binding_state: HostBindingState::Active,
         initial_host_key_binding_hash: format!("blake2b:{}", "2".repeat(64)),
-        initial_hkb_generation: 1,
         issuer_host: host_ref,
     }
 }
@@ -266,9 +263,7 @@ fn sample_host_proof(host_ref: &HostRef) -> HostExecutionProof {
         purpose: "host.principal-binding.accept".into(),
         payload_hash: format!("blake2b:{}", "3".repeat(64)),
         host_id: host_ref.host_id.clone(),
-        host_did: host_ref.host_did.clone(),
         host_key_binding_hash: host_ref.host_key_binding_hash.clone(),
-        generation: host_ref.generation,
         issued_at: 1_700_000_000,
         nonce: "4".repeat(64),
         signature: Vec::new(),
@@ -310,7 +305,6 @@ async fn service_host_binding_authority_requests_are_signed() {
             "service:base",
             &claims.host_id,
             &claims.initial_host_key_binding_hash,
-            claims.initial_hkb_generation,
         )
         .await
         .unwrap();
@@ -333,7 +327,7 @@ async fn service_host_binding_authority_requests_are_signed() {
     let offer_body: Value = serde_json::from_slice(&offer.body).unwrap();
     assert_eq!(offer_body["service_id"], "service:base");
     assert_eq!(offer_body["host_id"], claims.host_id);
-    assert_eq!(offer_body["initial_hkb_generation"], 1);
+    assert!(offer_body.get("initial_hkb_generation").is_none());
     let issue = requests
         .iter()
         .find(|request| request.url.path() == "/service-host-bindings")
@@ -501,39 +495,30 @@ async fn verifier_write_is_rejected_before_http() {
 }
 
 fn dummy_host_identity_anchor() -> HostIdentityAnchor {
-    let host_id = format!("host_{}", "0".repeat(64));
+    let host_id = "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP";
     let nonce = "0".repeat(64);
     let payload_hash = format!("blake2b:{}", "0".repeat(64));
     serde_json::from_value(serde_json::json!({
         "claim": {
-            "profile": "host.identity-anchor/v1",
+            "profile": "host.identity-anchor/v2",
             "host_key_binding": {
-                "profile": "host.key-binding/v1",
+                "profile": "host.key-binding/v2",
                 "host_id": host_id,
-                "host_did": "did:key:test",
-                "generation": 1,
-                "previous_binding_id": null,
-                "previous_host_did": null,
                 "issued_at": 100,
                 "valid_from": 100,
                 "valid_until": null,
-                "key_nonce": nonce,
                 "host_root_scheme": 1,
                 "host_fingerprint_provider": "test.provider",
-                "signature": [],
-                "rotation_signature": null
+                "signature": []
             },
-            "previous_anchor_id": null,
             "initial_authority_host_bindings": []
         },
         "host_proof": {
-            "profile": "host.execution-proof/v1",
+            "profile": "host.execution-proof/v2",
             "purpose": "host.identity-anchor",
             "payload_hash": payload_hash,
             "host_id": host_id,
-            "host_did": "did:key:test",
             "host_key_binding_hash": payload_hash,
-            "generation": 1,
             "issued_at": 100,
             "nonce": nonce,
             "signature": []
@@ -589,7 +574,7 @@ async fn get_host_identity_status_uses_nonce_get_and_does_not_assert_trust() {
     let host_id = format!("host_{}", "1".repeat(64));
     let nonce = "fresh-host-nonce";
     let status_json = serde_json::json!({
-        "profile": "host.identity-status/v1",
+        "profile": "host.identity-status/v2",
         "host_id": host_id,
         "host_did": "did:key:test",
         "host_key_binding_hash": "blake2b:test",

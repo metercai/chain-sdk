@@ -248,8 +248,6 @@ pub struct ChainSdkConfig {
     pub cache_ttl_secs: u64,
     /// 续期提醒窗口（秒）。
     pub valid_until_refresh_window_secs: u64,
-    /// G8 attestation 信任根（signer did:key）；验证用 anchor/participant/service 读取在未配置时 fail closed。
-    pub attestation_trust_root: Option<String>,
     /// 已解析的密钥库密码（不序列化、不打印）。
     #[serde(skip)]
     pub resolved_password: Option<SecretString>,
@@ -271,7 +269,6 @@ impl Default for ChainSdkConfig {
             require_finalized_node: true,
             cache_ttl_secs: 300,
             valid_until_refresh_window_secs: 86_400,
-            attestation_trust_root: None,
             resolved_password: None,
         }
     }
@@ -308,8 +305,6 @@ pub struct ConfigOverrides {
     pub issuer_signing: Option<bool>,
     /// 中心化端点。
     pub centralized_endpoint: Option<String>,
-    /// G8 attestation 信任根。
-    pub attestation_trust_root: Option<String>,
     /// 链端点。
     pub chain_endpoint: Option<String>,
     /// 是否要求 finalized。
@@ -343,7 +338,6 @@ impl std::fmt::Debug for ConfigOverrides {
             .field("did_resolution", &self.did_resolution)
             .field("issuer_signing", &self.issuer_signing)
             .field("centralized_endpoint", &self.centralized_endpoint)
-            .field("attestation_trust_root", &self.attestation_trust_root)
             .field("chain_endpoint", &self.chain_endpoint)
             .field("require_finalized_node", &self.require_finalized_node)
             .field("cache_ttl_secs", &self.cache_ttl_secs)
@@ -382,7 +376,6 @@ struct FileSection {
     cache_ttl_secs: Option<u64>,
     valid_until_refresh_window_secs: Option<u64>,
     require_finalized_node: Option<bool>,
-    attestation_trust_root: Option<String>,
     key_vault: Option<FileKeyVault>,
     participant: Option<FileParticipant>,
     did: Option<FileDid>,
@@ -483,9 +476,6 @@ fn apply_file(config: &mut ChainSdkConfig) -> Result<(), ChainSdkError> {
     }
     if let Some(value) = section.require_finalized_node {
         config.require_finalized_node = value;
-    }
-    if let Some(value) = section.attestation_trust_root {
-        config.attestation_trust_root = Some(value);
     }
     if let Some(kv) = section.key_vault {
         if let Some(value) = kv.scheme {
@@ -621,9 +611,6 @@ fn apply_env(config: &mut ChainSdkConfig) -> Result<(), ChainSdkError> {
     if let Some(value) = env_bool("CHAIN_SDK_ISSUER_SIGNING")? {
         config.capabilities.issuer_signing = value;
     }
-    if let Some(value) = env_string("CHAIN_SDK_ATTESTATION_TRUST_ROOT") {
-        config.attestation_trust_root = Some(value);
-    }
     if let Some(value) = env_string("CHAIN_SDK_CENTRALIZED_ENDPOINT") {
         config.centralized_endpoint = value;
     }
@@ -692,9 +679,6 @@ fn apply_overrides(config: &mut ChainSdkConfig, overrides: ConfigOverrides) {
     }
     if let Some(value) = overrides.centralized_endpoint {
         config.centralized_endpoint = value;
-    }
-    if let Some(value) = overrides.attestation_trust_root {
-        config.attestation_trust_root = Some(value);
     }
     if let Some(value) = overrides.chain_endpoint {
         config.chain_endpoint = value;
@@ -855,11 +839,6 @@ fn validate_for_build(config: &ChainSdkConfig) -> Result<(), ChainSdkError> {
         return Err(ChainSdkError::ConfigError(
             "participant.controller_did is required (did-sdk needs a participant DID)".into(),
         ));
-    }
-    if let Some(root) = config.attestation_trust_root.as_deref() {
-        did_sdk::keyvault_core::crypto::decode_did_key_pubkey(root).map_err(|error| {
-            ChainSdkError::ConfigError(format!("invalid attestation_trust_root: {error}"))
-        })?;
     }
     Ok(())
 }

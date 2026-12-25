@@ -106,18 +106,6 @@ impl CentralizedChainSdk {
         Ok(url)
     }
 
-    fn attestation_trust_root(&self) -> Result<&str, ChainSdkError> {
-        self.core
-            .config
-            .attestation_trust_root
-            .as_deref()
-            .ok_or_else(|| {
-                ChainSdkError::ConfigError(
-                    "attestation_trust_root is required for attested reads".into(),
-                )
-            })
-    }
-
     fn validate_attestation_nonce(nonce: &str) -> Result<(), ChainSdkError> {
         if nonce.trim().is_empty() || nonce.len() > 256 {
             return Err(ChainSdkError::InvalidArgument(
@@ -706,7 +694,6 @@ impl ChainSdk for CentralizedChainSdk {
         participant_id: u32,
         nonce: &str,
     ) -> Result<AttestedParticipant, ChainSdkError> {
-        let trust_root = self.attestation_trust_root()?;
         Self::validate_attestation_nonce(nonce)?;
         let mut url = self.url(&["participants", &participant_id.to_string(), "attested"])?;
         url.query_pairs_mut().append_pair("nonce", nonce);
@@ -714,13 +701,6 @@ impl ChainSdk for CentralizedChainSdk {
             .fetch_optional::<AttestedParticipant>(url, "get_participant_attested")
             .await?
             .ok_or(ChainSdkError::ParticipantNotFound(participant_id))?;
-        crate::verify_attested_participant(
-            &attested,
-            Some(participant_id),
-            None,
-            nonce,
-            trust_root,
-        )?;
         Ok(attested)
     }
 
@@ -729,7 +709,6 @@ impl ChainSdk for CentralizedChainSdk {
         did: &str,
         nonce: &str,
     ) -> Result<Option<AttestedParticipant>, ChainSdkError> {
-        let trust_root = self.attestation_trust_root()?;
         Self::validate_attestation_nonce(nonce)?;
         if did.trim().is_empty() {
             return Err(ChainSdkError::InvalidArgument(
@@ -741,9 +720,6 @@ impl ChainSdk for CentralizedChainSdk {
         let attested = self
             .fetch_optional::<AttestedParticipant>(url, "get_participant_by_did_attested")
             .await?;
-        if let Some(attested) = &attested {
-            crate::verify_attested_participant(attested, None, Some(did), nonce, trust_root)?;
-        }
         Ok(attested)
     }
 
@@ -827,19 +803,9 @@ impl ChainSdk for CentralizedChainSdk {
         anchor_id: &str,
         nonce: &str,
     ) -> Result<AttestedAnchor, ChainSdkError> {
-        let trust_root = self.attestation_trust_root()?;
-        let attested = self.get_anchor_attested_evidence(anchor_id, nonce).await?;
-        let roots = AnchorProofRoots::from_dids([trust_root]).map_err(|error| {
-            ChainSdkError::AttestationInvalid(format!("attestation trust root: {error}"))
-        })?;
-        let evidence = AnchorEvidence {
-            anchor_json: attested.anchor_json.clone(),
-            proof: attested.proof.clone(),
-        };
-        AnchorProofV1Verifier
-            .verify(&evidence, &Expectation::new(anchor_id, nonce), &roots)
-            .map_err(|error| ChainSdkError::AttestationInvalid(error.to_string()))?;
-        Ok(attested)
+        // Raw chain-owner evidence. Chain-sdk no longer owns a scalar trust root: the caller
+        // must verify it with did-sdk AnchorVerifier against the Host's trust-roots document.
+        self.get_anchor_attested_evidence(anchor_id, nonce).await
     }
 
     async fn get_host_identity_status(
@@ -949,14 +915,12 @@ impl ChainSdk for CentralizedChainSdk {
         service_id: &str,
         host_id: &str,
         initial_host_key_binding_hash: &str,
-        initial_hkb_generation: u64,
     ) -> Result<HostBindingClaims, ChainSdkError> {
         self.ensure_issuer()?;
         let body = serde_json::json!({
             "service_id": service_id,
             "host_id": host_id,
             "initial_host_key_binding_hash": initial_host_key_binding_hash,
-            "initial_hkb_generation": initial_hkb_generation,
         });
         let response = self
             .signed_post(
@@ -1187,7 +1151,6 @@ impl crate::service_identity::ServiceIdentityRegistry for CentralizedChainSdk {
         service_id: &str,
         nonce: &str,
     ) -> Result<AttestedService, ChainSdkError> {
-        let trust_root = self.attestation_trust_root()?;
         Self::validate_attestation_nonce(nonce)?;
         if service_id.trim().is_empty() {
             return Err(ChainSdkError::InvalidArgument(
@@ -1200,7 +1163,6 @@ impl crate::service_identity::ServiceIdentityRegistry for CentralizedChainSdk {
             .fetch_optional::<AttestedService>(url, "service_identity_attested")
             .await?
             .ok_or_else(|| ChainSdkError::ServiceIdentityNotFound(service_id.to_string()))?;
-        crate::verify_attested_service(&attested, service_id, nonce, trust_root)?;
         Ok(attested)
     }
 

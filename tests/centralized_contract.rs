@@ -329,7 +329,6 @@ async fn attested_anchor_missing_and_service_identity_missing_are_not_found() {
             .to_bytes(),
     );
     let mut cfg = config(&server, 0);
-    cfg.attestation_trust_root = Some(signer);
     let sdk = build_centralized_chain_sdk(&cfg).unwrap();
     let error = sdk
         .get_anchor_attested("missing", "nonce")
@@ -342,7 +341,7 @@ async fn attested_anchor_missing_and_service_identity_missing_are_not_found() {
 }
 
 #[tokio::test]
-async fn attested_anchor_requires_trust_root_and_verifies_when_pinned() {
+async fn attested_anchor_returns_raw_evidence_without_scalar_trust_root() {
     use chain_sdk::keyvault_core::crypto::{
         ed25519::sign_with_seed, ed25519_dalek::SigningKey, encode_did_key,
     };
@@ -382,18 +381,9 @@ async fn attested_anchor_requires_trust_root_and_verifies_when_pinned() {
         .mount(&server)
         .await;
 
-    let pinned = build_centralized_chain_sdk(&{
-        let mut cfg = config(&server, 0);
-        cfg.attestation_trust_root = Some(signer.clone());
-        cfg
-    })
-    .unwrap();
-    let attested = pinned.get_anchor_attested("a1", nonce).await.unwrap();
-    assert!(attested.proof.signature == signature);
-
-    let unpinned = build_centralized_chain_sdk(&config(&server, 0)).unwrap();
-    let error = unpinned.get_anchor_attested("a1", nonce).await.unwrap_err();
-    assert!(matches!(error, ChainSdkError::ConfigError(_)));
+    let sdk = build_centralized_chain_sdk(&config(&server, 0)).unwrap();
+    let attested = sdk.get_anchor_attested("a1", nonce).await.unwrap();
+    assert_eq!(attested.proof.signature, signature);
 }
 
 #[tokio::test]
@@ -426,7 +416,6 @@ async fn verification_anchor_read_uses_dynamic_attestation() {
         .await;
 
     let mut cfg = config(&server, 0);
-    cfg.attestation_trust_root = Some(signer);
     let sdk = build_centralized_chain_sdk(&cfg).unwrap();
     let record = sdk.get_anchor_for_verification("a1").await.unwrap();
     assert_eq!(record.anchor_id, "a1");

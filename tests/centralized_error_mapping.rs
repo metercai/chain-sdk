@@ -181,9 +181,8 @@ async fn service_host_binding_errors_map_to_typed_variants() {
         .await
         .offer_service_host_binding(
             "service:base",
-            &format!("host_{}", "1".repeat(64)),
+            "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
             &format!("blake2b:{}", "2".repeat(64)),
-            1,
         )
         .await
         .unwrap_err();

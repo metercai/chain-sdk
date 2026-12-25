@@ -163,14 +163,6 @@ impl SdkCore {
 
     /// Load both configured issuer keys without signing anything.
     pub(crate) async fn preflight_keys(&self) -> Result<(), ChainSdkError> {
-        if self.config.mode == crate::config::ChainSdkMode::Centralized
-            && self.config.capabilities.vc_wallet
-            && self.config.attestation_trust_root.is_none()
-        {
-            return Err(ChainSdkError::ConfigError(
-                "centralized vc-wallet verification requires attestation_trust_root".into(),
-            ));
-        }
         if self.role != SdkRole::Issuer {
             return Ok(());
         }
@@ -445,7 +437,7 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
     ///
     /// Default implementations fail closed. Centralized forwards the exact Host-signed body;
     /// the chain-owner service validates the initial authority HostBindings, HostKeyBinding
-    /// continuity and current pointer. A chain-sdk proxy cannot substitute these checks.
+    /// single HostKeyBinding. A chain-sdk proxy cannot substitute these checks.
     async fn register_host_identity_anchor(
         &self,
         _anchor: &HostIdentityAnchor,
@@ -465,7 +457,6 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
         _service_id: &str,
         _host_id: &str,
         _initial_host_key_binding_hash: &str,
-        _initial_hkb_generation: u64,
     ) -> Result<HostBindingClaims, ChainSdkError> {
         Err(ChainSdkError::Unsupported(
             "offer_service_host_binding".into(),

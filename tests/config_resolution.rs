@@ -46,17 +46,6 @@ fn centralized_endpoint_requires_tls_unless_loopback() {
 }
 
 #[test]
-fn invalid_attestation_trust_root_is_rejected_at_build() {
-    let mut config = ChainSdkConfig::default();
-    config.participant.controller_did = "did:web:test.example.com".into();
-    config.attestation_trust_root = Some("did:key:not-a-valid-key".into());
-    assert!(matches!(
-        build_chain_sdk(&config),
-        Err(ChainSdkError::ConfigError(_))
-    ));
-}
-
-#[test]
 fn concrete_centralized_factory_requires_centralized_mode() {
     let config = ChainSdkConfig {
         participant: chain_sdk::config::ParticipantConfig {

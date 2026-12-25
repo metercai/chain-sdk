@@ -47,21 +47,17 @@ fn fixture_state() -> MockState {
 #[tokio::test]
 async fn scoped_create_retains_host_evidence_fields() {
     let sdk = build_mock_chain_sdk_with_state(&issuer_config(), fixture_state()).unwrap();
-    let host_id = format!("host_{}", "11".repeat(32));
+    let host_id = "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP".to_string();
     let issuer_host = HostRef {
         host_id: host_id.clone(),
-        host_did: "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP".into(),
         host_key_binding_hash: format!("blake2b:{}", "22".repeat(32)),
-        generation: 1,
     };
     let host_proof = HostExecutionProof {
-        profile: "host.execution-proof/v1".into(),
+        profile: "host.execution-proof/v2".into(),
         purpose: "anchor.email-binding.issue".into(),
         payload_hash: format!("blake2b:{}", "33".repeat(32)),
         host_id,
-        host_did: issuer_host.host_did.clone(),
         host_key_binding_hash: issuer_host.host_key_binding_hash.clone(),
-        generation: 1,
         issued_at: 1_700_000_000,
         nonce: "ab".repeat(32),
         signature: vec![0u8; 64],
@@ -153,7 +149,7 @@ async fn host_subject_anchor_can_be_listed() {
             0,
             AnchorCreateOptions {
                 subject: Some(AnchorSubject::Host("host_abc".into())),
-                public_payload: Some(json!({"profile": "host.identity-anchor/v1"})),
+                public_payload: Some(json!({"profile": "host.identity-anchor/v2"})),
                 ..Default::default()
             },
         )

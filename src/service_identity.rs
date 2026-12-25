@@ -454,6 +454,12 @@ pub struct ServiceSigner {
     pub role: ServiceRole,
     /// Authorized business scope (`None` for the service role).
     pub scope: Option<String>,
+    /// Chain-owner proof roots from the Host's signed trust-roots document.
+    ///
+    /// When set, every sign verifies the live service-identity attestation against these
+    /// roots. When absent, the signer trusts the supplied registry's verification view
+    /// (used by in-process/mock registries).
+    pub trust_roots: Option<did_sdk::AnchorProofRoots>,
 }
 
 impl ServiceSigner {
@@ -476,7 +482,15 @@ impl ServiceSigner {
             verification_method,
             role,
             scope,
+            trust_roots: None,
         })
+    }
+
+    /// Require chain-owner service-identity attestations to verify against these Host trust roots.
+    #[must_use]
+    pub fn with_trust_roots(mut self, trust_roots: did_sdk::AnchorProofRoots) -> Self {
+        self.trust_roots = Some(trust_roots);
+        self
     }
 
     /// Sign `payload` after validating the live role binding and did:web relationship.
@@ -492,9 +506,31 @@ impl ServiceSigner {
         payload: &[u8],
     ) -> Result<Ed25519Signature, ChainSdkError> {
         let now = now_unix();
-        let identity = registry
-            .service_identity_for_verification(&self.service_id)
-            .await?;
+        let identity = if let Some(trust_roots) = &self.trust_roots {
+            use base64::Engine as _;
+            let mut nonce = [0u8; 32];
+            getrandom::fill(&mut nonce)
+                .map_err(|error| ChainSdkError::ChainUnavailable(format!("nonce entropy: {error}")))?;
+            let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce);
+            let attested = registry
+                .service_identity_attested(&self.service_id, &nonce)
+                .await?;
+            if !trust_roots.contains(&attested.proof.signer) {
+                return Err(ChainSdkError::AttestationInvalid(
+                    "service identity attestation signer is not a trusted Host root".into(),
+                ));
+            }
+            crate::verify_attested_service(
+                &attested,
+                &self.service_id,
+                &nonce,
+                &attested.proof.signer,
+            )?
+        } else {
+            registry
+                .service_identity_for_verification(&self.service_id)
+                .await?
+        };
         let document = resolver.resolve_service_document(&self.service_id).await?;
         verify_service_role_binding(
             &identity,

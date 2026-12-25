@@ -156,13 +156,3 @@ async fn did_resolution_capability_gates_resolvers() {
     let error = sdk.resolve_did_key(&did).unwrap_err();
     assert!(matches!(error, ChainSdkError::Unsupported(_)));
 }
-
-#[tokio::test]
-async fn preflight_rejects_centralized_verification_without_trust_root() {
-    let mut cfg = config(SdkRole::Verifier);
-    cfg.mode = ChainSdkMode::Centralized;
-    cfg.centralized_endpoint = "http://127.0.0.1:8080".into();
-    let sdk = build_chain_sdk(&cfg).unwrap();
-    let error = sdk.preflight().await.unwrap_err();
-    assert!(matches!(error, ChainSdkError::ConfigError(_)));
-}

@@ -611,7 +611,6 @@ async fn enroll_gateway_host(
             service_id,
             &hkb.host_id,
             &hkb.binding_hash(),
-            hkb.generation,
         )
         .await
         .map_err(|error| error.to_string())?;
@@ -622,7 +621,6 @@ async fn enroll_gateway_host(
         || claims.subject_id != service_id
         || claims.host_id != hkb.host_id
         || claims.initial_host_key_binding_hash != hkb.binding_hash()
-        || claims.initial_hkb_generation != hkb.generation
         || claims.binding_state != HostBindingState::Active
     {
         return Err("Service HostBinding offer does not match this Service/Host".into());
@@ -630,9 +628,7 @@ async fn enroll_gateway_host(
     claims.validate().map_err(|error| error.to_string())?;
     let acceptance =
         accept_principal_host_binding(&host, &claims).map_err(|error| error.to_string())?;
-    if acceptance.host_key_binding_hash != claims.initial_host_key_binding_hash
-        || acceptance.generation != claims.initial_hkb_generation
-    {
+    if acceptance.host_key_binding_hash != claims.initial_host_key_binding_hash {
         return Err("Host acceptance does not match the offered HostKeyBinding".into());
     }
     let binding = sdk
