@@ -173,10 +173,21 @@ impl ChainDidWebResolver {
             }
         }
         let url = did_web_url(did)?;
-        let response =
-            self.http.get(&url).send().await.map_err(|error| {
-                DidSdkError::DidResolutionFailed(format!("fetch {url}: {error}"))
-            })?;
+        let mut attempt = 0u64;
+        let response = loop {
+            attempt += 1;
+            match self.http.get(&url).send().await {
+                Ok(response) => break response,
+                Err(_error) if attempt < 3 => {
+                    tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
+                }
+                Err(error) => {
+                    return Err(DidSdkError::DidResolutionFailed(format!(
+                        "fetch {url}: {error}"
+                    )))
+                }
+            }
+        };
         if !response.status().is_success() {
             return Err(DidSdkError::DidResolutionFailed(format!(
                 "fetch {url}: HTTP {}",
