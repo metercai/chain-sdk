@@ -1,5 +1,10 @@
 # ChainSdk Interface Contract
 
+> **v8 correction (2026-12-25).** `attestation_trust_root` and chain-sdk scalar attested verification
+> are removed. Anchor reads are raw nonce-bound evidence; callers verify them with did-ddk
+> `AnchorVerifier` against the Host's signed `host-trust-roots` document. HostID is now `did:key`.
+> Where this contract mentions the removed trust-root config or HostDID generation, v8 wins.
+
 | Item | Value |
 |---|---|
 | Package | `chain-sdk` `0.7.0` |
