@@ -23,8 +23,10 @@ use async_trait::async_trait;
 use did_sdk::anchor::{AnchorVerificationError, verify_anchor_active, verify_vc_anchor_binding};
 use did_sdk::keyvault_core::signing_input::{issued_vc_v1, vp_sd_v1};
 use did_sdk::{
-    AnchorIntent, CredentialAnchorProvider, CredentialIssuer, CredentialStatus,
-    ServiceCredentialRequest, ServiceIssuedCredential,
+    AnchorClaimContext, AnchorEvidence, AnchorIntent, AnchorProofRoots, AnchorProofV1Verifier,
+    AnchorProofVerifier, AnchorVerifier, CredentialAnchorProvider, CredentialIssuer,
+    CredentialStatus, Expectation, IssuedVcClaimVerifier, ServiceCredentialRequest,
+    ServiceIssuedCredential,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -129,7 +131,21 @@ pub trait SelectiveDisclosure: Send + Sync {
         request: SdIssueRequest,
     ) -> Result<SdIssuedCredential, ChainSdkError>;
 
+    /// Verify an SD presentation with trusted AnchorProof roots.
+    ///
+    /// This is the only SD verification entrypoint that verifies chain-owner AnchorProofs and
+    /// participant attestations against the Host-signed trust-root set. The no-roots method is
+    /// retained only for the trusted in-process Mock backend; Centralized rejects it.
+    async fn verify_sd_presentation_with_roots(
+        &self,
+        presentation: &SdPresentation,
+        expected: &SdExpected,
+        anchor_proof_roots: &AnchorProofRoots,
+    ) -> Result<SdVerificationReport, ChainSdkError>;
+
     /// Verify an SD presentation (holder/VC proofs, disclosures, anchor).
+    ///
+    /// Centralized rejects this no-roots entrypoint; use `verify_sd_presentation_with_roots`.
     async fn verify_sd_presentation(
         &self,
         presentation: &SdPresentation,
@@ -639,12 +655,77 @@ pub(crate) async fn issue<C: ChainSdk + 'static>(
     }
 }
 
+fn fresh_sd_verification_nonce() -> Result<String, ChainSdkError> {
+    let mut nonce = [0u8; 32];
+    getrandom::fill(&mut nonce).map_err(|error| {
+        ChainSdkError::ChainUnavailable(format!("SD verification nonce entropy: {error}"))
+    })?;
+    Ok(hex::encode(nonce))
+}
+
+fn verify_sd_anchor_with_roots(
+    roots: &AnchorProofRoots,
+    anchor_id: &str,
+    nonce: &str,
+    attested: &crate::AttestedAnchor,
+    credential: &did_sdk::VerifiableCredential,
+    now: u64,
+) -> Result<AnchorRecord, ChainSdkError> {
+    let evidence = AnchorEvidence {
+        anchor_json: attested.anchor_json.clone(),
+        proof: attested.proof.clone(),
+    };
+    let mut verifier = AnchorVerifier::new(roots.clone());
+    verifier
+        .register_claim_verifier(Box::new(IssuedVcClaimVerifier))
+        .map_err(|error| {
+            ChainSdkError::AttestationInvalid(format!("SD anchor verifier: {error}"))
+        })?;
+    let context = AnchorClaimContext::IssuedVc { vc: credential };
+    verifier
+        .verify(
+            &evidence,
+            &Expectation::new(anchor_id, nonce),
+            &context,
+            now,
+        )
+        .map(|verified| verified.record().clone())
+        .map_err(|error| ChainSdkError::AttestationInvalid(format!("SD anchor evidence: {error}")))
+}
+
+/// Verify a participant through its signed attestation when roots are supplied.
+async fn participant_for_sd_with_roots<C: ChainSdk + ?Sized>(
+    sdk: &C,
+    did: &str,
+    roots: &AnchorProofRoots,
+) -> Result<Option<ParticipantRecord>, ChainSdkError> {
+    let nonce = fresh_sd_verification_nonce()?;
+    let attested = sdk.get_participant_by_did_attested(did, &nonce).await?;
+    let Some(attested) = attested else {
+        return Ok(None);
+    };
+    if !roots.contains(&attested.proof.signer) {
+        return Err(ChainSdkError::AttestationInvalid(
+            "participant attestation signer is not a trusted Host root".into(),
+        ));
+    }
+    crate::attestation::verify_attested_participant(
+        &attested,
+        None,
+        Some(did),
+        &nonce,
+        &attested.proof.signer,
+    )
+    .map(Some)
+}
+
 /// Shared verification implementation.
 pub(crate) async fn verify<C: ChainSdk + ?Sized>(
     sdk: &C,
     did: &dyn DidPort,
     presentation: &SdPresentation,
     expected: &SdExpected,
+    anchor_proof_roots: Option<&AnchorProofRoots>,
 ) -> Result<SdVerificationReport, ChainSdkError> {
     if !sdk.capabilities().vc_wallet {
         return Err(ChainSdkError::Unsupported(
@@ -749,7 +830,13 @@ pub(crate) async fn verify<C: ChainSdk + ?Sized>(
         let anchor = if let Some(anchor) = anchor_cache.get(&id) {
             anchor.clone()
         } else {
-            let anchor = sdk.get_anchor_for_verification(&id).await?;
+            let anchor = if let Some(roots) = anchor_proof_roots {
+                let nonce = fresh_sd_verification_nonce()?;
+                let attested = sdk.get_anchor_attested_evidence(&id, &nonce).await?;
+                verify_sd_anchor_with_roots(roots, &id, &nonce, &attested, credential, unix_now())?
+            } else {
+                sdk.get_anchor_for_verification(&id).await?
+            };
             anchor_cache.insert(id.clone(), anchor.clone());
             anchor
         };
@@ -760,10 +847,13 @@ pub(crate) async fn verify<C: ChainSdk + ?Sized>(
         let participant = if let Some(participant) = participant_cache.get(&credential.issuer) {
             participant.clone()
         } else {
-            let participant = sdk
-                .get_participant_by_did_for_verification(&credential.issuer)
-                .await?
-                .ok_or_else(|| ChainSdkError::ParticipantDidNotFound(credential.issuer.clone()))?;
+            let participant = if let Some(roots) = anchor_proof_roots {
+                participant_for_sd_with_roots(sdk, &credential.issuer, roots).await?
+            } else {
+                sdk.get_participant_by_did_for_verification(&credential.issuer)
+                    .await?
+            }
+            .ok_or_else(|| ChainSdkError::ParticipantDidNotFound(credential.issuer.clone()))?;
             participant_cache.insert(credential.issuer.clone(), participant.clone());
             participant
         };
@@ -788,7 +878,14 @@ pub(crate) async fn verify<C: ChainSdk + ?Sized>(
             )));
         }
         if credential.credential_status.is_some() {
-            match sdk.check_credential_status(credential).await? {
+            let status = match anchor_proof_roots {
+                Some(roots) => {
+                    sdk.check_credential_status_with_roots(credential, roots)
+                        .await?
+                }
+                None => sdk.check_credential_status(credential).await?,
+            };
+            match status {
                 Some(CredentialStatus::Valid) => {}
                 Some(CredentialStatus::Revoked) => {
                     return Err(ChainSdkError::InvalidArgument(
@@ -840,6 +937,23 @@ pub(crate) async fn check_credential_status<C: ChainSdk + ?Sized>(
     sdk: &C,
     vc: &did_sdk::VerifiableCredential,
 ) -> Result<Option<CredentialStatus>, ChainSdkError> {
+    check_credential_status_inner(sdk, vc, None).await
+}
+
+/// Resolve credential-status anchors with AnchorProof verification against `roots`.
+pub(crate) async fn check_credential_status_with_roots<C: ChainSdk + ?Sized>(
+    sdk: &C,
+    vc: &did_sdk::VerifiableCredential,
+    roots: &AnchorProofRoots,
+) -> Result<Option<CredentialStatus>, ChainSdkError> {
+    check_credential_status_inner(sdk, vc, Some(roots)).await
+}
+
+async fn check_credential_status_inner<C: ChainSdk + ?Sized>(
+    sdk: &C,
+    vc: &did_sdk::VerifiableCredential,
+    roots: Option<&AnchorProofRoots>,
+) -> Result<Option<CredentialStatus>, ChainSdkError> {
     let Some(status) = vc.credential_status.as_ref() else {
         return Ok(None);
     };
@@ -849,7 +963,27 @@ pub(crate) async fn check_credential_status<C: ChainSdk + ?Sized>(
 
     let mut all_valid = true;
     for anchor_id in anchor_ids {
-        match sdk.get_anchor_for_verification(&anchor_id).await {
+        let anchor_result = if let Some(roots) = roots {
+            let nonce = fresh_sd_verification_nonce()?;
+            let attested = sdk.get_anchor_attested_evidence(&anchor_id, &nonce).await?;
+            let evidence = AnchorEvidence {
+                anchor_json: attested.anchor_json.clone(),
+                proof: attested.proof.clone(),
+            };
+            AnchorProofV1Verifier
+                .verify(&evidence, &Expectation::new(&anchor_id, &nonce), roots)
+                .map_err(|error| {
+                    ChainSdkError::AttestationInvalid(format!(
+                        "credential-status anchor proof: {error}"
+                    ))
+                })?;
+            serde_json::from_str::<AnchorRecord>(&attested.anchor_json).map_err(|error| {
+                ChainSdkError::AttestationInvalid(format!("credential-status anchor: {error}"))
+            })
+        } else {
+            sdk.get_anchor_for_verification(&anchor_id).await
+        };
+        match anchor_result {
             Ok(anchor) => {
                 match verify_anchor_active(&anchor, unix_now()) {
                     Ok(()) => {}
@@ -926,7 +1060,17 @@ impl SelectiveDisclosure for crate::mock::MockChainSdk {
             .did
             .as_deref()
             .ok_or_else(|| ChainSdkError::SignerUnavailable("did-sdk not assembled".into()))?;
-        verify(self, did, presentation, expected).await
+        verify(self, did, presentation, expected, None).await
+    }
+
+    async fn verify_sd_presentation_with_roots(
+        &self,
+        presentation: &SdPresentation,
+        expected: &SdExpected,
+        _anchor_proof_roots: &AnchorProofRoots,
+    ) -> Result<SdVerificationReport, ChainSdkError> {
+        // MockChainSdk is the explicitly trusted in-process backend.
+        self.verify_sd_presentation(presentation, expected).await
     }
 }
 
@@ -946,14 +1090,124 @@ impl SelectiveDisclosure for crate::centralized::CentralizedChainSdk {
 
     async fn verify_sd_presentation(
         &self,
+        _presentation: &SdPresentation,
+        _expected: &SdExpected,
+    ) -> Result<SdVerificationReport, ChainSdkError> {
+        Err(ChainSdkError::ConfigError(
+            "SD verification requires AnchorProofRoots; use verify_sd_presentation_with_roots"
+                .into(),
+        ))
+    }
+
+    async fn verify_sd_presentation_with_roots(
+        &self,
         presentation: &SdPresentation,
         expected: &SdExpected,
+        anchor_proof_roots: &AnchorProofRoots,
     ) -> Result<SdVerificationReport, ChainSdkError> {
         let did = self
             .core()
             .did
             .as_deref()
             .ok_or_else(|| ChainSdkError::SignerUnavailable("did-sdk not assembled".into()))?;
-        verify(self, did, presentation, expected).await
+        verify(self, did, presentation, expected, Some(anchor_proof_roots)).await
+    }
+}
+
+#[cfg(test)]
+mod root_aware_verification_tests {
+    use super::*;
+    use did_sdk::keyvault_core::crypto::ed25519::sign_with_seed;
+    use did_sdk::keyvault_core::crypto::encode_did_key;
+
+    fn root(seed: [u8; 32]) -> String {
+        let signing = did_sdk::keyvault_core::crypto::ed25519_dalek::SigningKey::from_bytes(&seed);
+        encode_did_key(&signing.verifying_key().to_bytes())
+    }
+
+    fn vc() -> did_sdk::VerifiableCredential {
+        did_sdk::VerifiableCredential {
+            context: vec!["https://www.w3.org/ns/credentials/v2".into()],
+            id: "urn:uuid:root-aware-sd".into(),
+            types: vec!["VerifiableCredential".into(), "SdTest".into()],
+            issuer: "did:key:z6MkTestIssuer".into(),
+            issuance_date: "2026-01-01T00:00:00Z".into(),
+            expiration_date: None,
+            credential_subject: serde_json::json!({"id": "did:key:z6MkTestHolder"}),
+            credential_status: None,
+            proof: None,
+            anchor_id: None,
+            host_proof: None,
+        }
+    }
+
+    fn attested(
+        credential: &did_sdk::VerifiableCredential,
+        seed: [u8; 32],
+        nonce: &str,
+    ) -> crate::AttestedAnchor {
+        let record = crate::AnchorRecord {
+            anchor_id: "anchor:sd-root-test".into(),
+            anchor_type: AnchorType::IssuedVc,
+            submitter_id: 1,
+            issuer_did: credential.issuer.clone(),
+            delegated_by_did: None,
+            payload_hash: did_sdk::anchor_payload_hash(credential).unwrap(),
+            revoked: false,
+            created_at: 1,
+            valid_until: 0,
+            subject: None,
+            public_payload: None,
+            service_id: None,
+            profile: None,
+            issuer_host: None,
+            issuer_host_proof: None,
+            subject_host: None,
+        };
+        let anchor_json = serde_json::to_string(&record).unwrap();
+        let attested_at = unix_now();
+        let input = format!("AnchorProof-v1\n{nonce}\n{attested_at}\n{anchor_json}");
+        crate::AttestedAnchor {
+            anchor_json,
+            proof: did_sdk::AnchorProof {
+                version: 1,
+                nonce: nonce.into(),
+                attested_at,
+                signer: root(seed),
+                signature: hex::encode(sign_with_seed(&seed, input.as_bytes())),
+            },
+        }
+    }
+
+    #[test]
+    fn sd_anchor_requires_trusted_root_and_valid_claim_binding() {
+        let mut credential = vc();
+        credential.anchor_id = Some("anchor:sd-root-test".into());
+        let seed = [0x55; 32];
+        let nonce = "root-aware-nonce";
+        let evidence = attested(&credential, seed, nonce);
+        let now = unix_now();
+        let roots = AnchorProofRoots::from_dids([root(seed)]).unwrap();
+        verify_sd_anchor_with_roots(
+            &roots,
+            "anchor:sd-root-test",
+            nonce,
+            &evidence,
+            &credential,
+            now,
+        )
+        .expect("trusted root verifies the IssuedVc anchor");
+        let wrong = AnchorProofRoots::from_dids([root([0x66; 32])]).unwrap();
+        assert!(
+            verify_sd_anchor_with_roots(
+                &wrong,
+                "anchor:sd-root-test",
+                nonce,
+                &evidence,
+                &credential,
+                now,
+            )
+            .is_err()
+        );
     }
 }

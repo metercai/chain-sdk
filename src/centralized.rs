@@ -11,9 +11,6 @@ use std::time::{Duration, Instant};
 use async_lock::RwLock;
 use async_trait::async_trait;
 use base64::Engine as _;
-use did_sdk::{
-    AnchorEvidence, AnchorProofRoots, AnchorProofV1Verifier, AnchorProofVerifier, Expectation,
-};
 use futures::{SinkExt, StreamExt};
 use reqwest::{Client, StatusCode, Url};
 use serde::de::DeserializeOwned;
@@ -1179,6 +1176,7 @@ impl crate::service_identity::ServiceIdentityRegistry for CentralizedChainSdk {
     async fn verify_delegation(
         &self,
         credential: &[u8],
+        anchor_proof_roots: &did_sdk::AnchorProofRoots,
     ) -> Result<crate::service_identity::ServiceBindingVerification, ChainSdkError> {
         use crate::service_identity::{
             ServiceBindingVerification, ServiceIdentityState, ServiceRole,
@@ -1216,9 +1214,21 @@ impl crate::service_identity::ServiceIdentityRegistry for CentralizedChainSdk {
                 "authority_kind must be chain_account".into(),
             ));
         }
-        let identity = self
-            .service_identity_for_verification(&claims.service_id)
+        let nonce = Self::fresh_attestation_nonce()?;
+        let attested = self
+            .service_identity_attested(&claims.service_id, &nonce)
             .await?;
+        if !anchor_proof_roots.contains(&attested.proof.signer) {
+            return Err(ChainSdkError::AttestationInvalid(
+                "service identity attestation signer is not a trusted Host root".into(),
+            ));
+        }
+        let identity = crate::verify_attested_service(
+            &attested,
+            &claims.service_id,
+            &nonce,
+            &attested.proof.signer,
+        )?;
         if identity.state != ServiceIdentityState::Active {
             return Ok(ServiceBindingVerification {
                 valid: false,

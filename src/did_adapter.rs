@@ -184,7 +184,7 @@ impl ChainDidWebResolver {
                 Err(error) => {
                     return Err(DidSdkError::DidResolutionFailed(format!(
                         "fetch {url}: {error}"
-                    )))
+                    )));
                 }
             }
         };

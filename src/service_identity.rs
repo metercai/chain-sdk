@@ -216,9 +216,13 @@ pub trait ServiceIdentityRegistry: Send + Sync {
     ) -> Result<ServiceIdentity, ChainSdkError>;
 
     /// Verify a service identity credential against the registry's authority/revocation state.
+    ///
+    /// The registry state must be read through an attested service read verified against
+    /// `anchor_proof_roots`; a raw registry response is not an authorization input.
     async fn verify_delegation(
         &self,
         credential: &[u8],
+        anchor_proof_roots: &did_sdk::AnchorProofRoots,
     ) -> Result<ServiceBindingVerification, ChainSdkError>;
 }
 
@@ -456,10 +460,12 @@ pub struct ServiceSigner {
     pub scope: Option<String>,
     /// Chain-owner proof roots from the Host's signed trust-roots document.
     ///
-    /// When set, every sign verifies the live service-identity attestation against these
-    /// roots. When absent, the signer trusts the supplied registry's verification view
-    /// (used by in-process/mock registries).
+    /// Every sign verifies the live service-identity attestation against these roots.
     pub trust_roots: Option<did_sdk::AnchorProofRoots>,
+    /// Authority SS58 expected on the matched ServiceRoleBinding.
+    pub expected_authority: Option<String>,
+    /// Minimum delegation epoch accepted on the matched ServiceRoleBinding.
+    pub min_epoch: u64,
 }
 
 impl ServiceSigner {
@@ -483,6 +489,8 @@ impl ServiceSigner {
             role,
             scope,
             trust_roots: None,
+            expected_authority: None,
+            min_epoch: 0,
         })
     }
 
@@ -490,6 +498,20 @@ impl ServiceSigner {
     #[must_use]
     pub fn with_trust_roots(mut self, trust_roots: did_sdk::AnchorProofRoots) -> Self {
         self.trust_roots = Some(trust_roots);
+        self
+    }
+
+    /// Require the matched role binding to have this authority SS58.
+    #[must_use]
+    pub fn with_expected_authority(mut self, authority: impl Into<String>) -> Self {
+        self.expected_authority = Some(authority.into());
+        self
+    }
+
+    /// Require the matched role binding's delegation epoch to be at least `epoch`.
+    #[must_use]
+    pub fn with_min_epoch(mut self, epoch: u64) -> Self {
+        self.min_epoch = epoch;
         self
     }
 
@@ -506,33 +528,33 @@ impl ServiceSigner {
         payload: &[u8],
     ) -> Result<Ed25519Signature, ChainSdkError> {
         let now = now_unix();
-        let identity = if let Some(trust_roots) = &self.trust_roots {
-            use base64::Engine as _;
-            let mut nonce = [0u8; 32];
-            getrandom::fill(&mut nonce)
-                .map_err(|error| ChainSdkError::ChainUnavailable(format!("nonce entropy: {error}")))?;
-            let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce);
-            let attested = registry
-                .service_identity_attested(&self.service_id, &nonce)
-                .await?;
-            if !trust_roots.contains(&attested.proof.signer) {
-                return Err(ChainSdkError::AttestationInvalid(
-                    "service identity attestation signer is not a trusted Host root".into(),
-                ));
-            }
-            crate::verify_attested_service(
-                &attested,
-                &self.service_id,
-                &nonce,
-                &attested.proof.signer,
-            )?
-        } else {
-            registry
-                .service_identity_for_verification(&self.service_id)
-                .await?
-        };
+        let trust_roots = self.trust_roots.as_ref().ok_or_else(|| {
+            ChainSdkError::ConfigError(
+                "ServiceSigner requires AnchorProofRoots; refusing an unverified registry read"
+                    .into(),
+            )
+        })?;
+        use base64::Engine as _;
+        let mut nonce = [0u8; 32];
+        getrandom::fill(&mut nonce)
+            .map_err(|error| ChainSdkError::ChainUnavailable(format!("nonce entropy: {error}")))?;
+        let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce);
+        let attested = registry
+            .service_identity_attested(&self.service_id, &nonce)
+            .await?;
+        if !trust_roots.contains(&attested.proof.signer) {
+            return Err(ChainSdkError::AttestationInvalid(
+                "service identity attestation signer is not a trusted Host root".into(),
+            ));
+        }
+        let identity = crate::verify_attested_service(
+            &attested,
+            &self.service_id,
+            &nonce,
+            &attested.proof.signer,
+        )?;
         let document = resolver.resolve_service_document(&self.service_id).await?;
-        verify_service_role_binding(
+        let binding = verify_service_role_binding(
             &identity,
             &document,
             &self.verification_method,
@@ -540,6 +562,27 @@ impl ServiceSigner {
             self.scope.as_deref(),
             now,
         )?;
+        let expected_authority = self.expected_authority.as_deref().ok_or_else(|| {
+            ChainSdkError::ConfigError(
+                "ServiceSigner requires an expected authority SS58; refusing an unbound role"
+                    .into(),
+            )
+        })?;
+        if binding.authority != expected_authority {
+            return Err(ChainSdkError::ServiceIdentityBindingInvalid(
+                "service role binding authority does not match the expected authority".into(),
+            ));
+        }
+        if self.min_epoch == 0 {
+            return Err(ChainSdkError::ConfigError(
+                "ServiceSigner requires a positive minimum epoch".into(),
+            ));
+        }
+        if binding.epoch < self.min_epoch {
+            return Err(ChainSdkError::ServiceIdentityBindingInvalid(
+                "service role binding epoch is below the required minimum".into(),
+            ));
+        }
         let signature = vault
             .sign(&self.key_id, payload)
             .await

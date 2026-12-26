@@ -3,12 +3,16 @@
 
 use async_trait::async_trait;
 use chain_sdk::{
-    AttestedService, ChainSdkError, DidDocument, ServiceBindingVerification, ServiceDidWebResolver,
-    ServiceIdentity, ServiceIdentityRegistry, ServiceIdentityState, ServiceKind, ServiceRole,
-    ServiceRoleBinding, ServiceRoleBindingState, ServiceSigner, VerificationMethod,
-    validate_service_id, validate_service_role_scope, validate_verification_method,
-    verify_service_did_web_method, verify_service_role_binding, verify_service_role_signature,
+    AnchorProof, AttestedService, ChainSdkError, DidDocument, ServiceBindingVerification,
+    ServiceDidWebResolver, ServiceIdentity, ServiceIdentityRegistry, ServiceIdentityState,
+    ServiceKind, ServiceRole, ServiceRoleBinding, ServiceRoleBindingState, ServiceSigner,
+    VerificationMethod, validate_service_id, validate_service_role_scope,
+    validate_verification_method, verify_service_did_web_method, verify_service_role_binding,
+    verify_service_role_signature,
 };
+use did_sdk::AnchorProofRoots;
+use did_sdk::keyvault_core::crypto::ed25519::sign_with_seed;
+use did_sdk::keyvault_core::crypto::ed25519_dalek::SigningKey;
 use did_sdk::keyvault_core::crypto::encode_did_key;
 use did_sdk::keyvault_core::{
     KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
@@ -18,6 +22,36 @@ const SERVICE_ID: &str = "did:web:gateway.example.com";
 const ISSUER_MAIL: &str = "did:web:gateway.example.com#issuer-mail";
 const ISSUER_MAIL_2: &str = "did:web:gateway.example.com#issuer-mail-2";
 const SERVICE_METHOD: &str = "did:web:gateway.example.com#service";
+
+const ATTESTATION_ROOT_SEED: [u8; 32] = [0x77; 32];
+
+fn attestation_root() -> String {
+    let key = SigningKey::from_bytes(&ATTESTATION_ROOT_SEED);
+    encode_did_key(&key.verifying_key().to_bytes())
+}
+
+fn attestation_roots() -> AnchorProofRoots {
+    AnchorProofRoots::from_dids([attestation_root()]).unwrap()
+}
+
+fn service_attestation(identity: &ServiceIdentity, nonce: &str) -> AttestedService {
+    let service_json = serde_json::to_string(identity).unwrap();
+    let attested_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let input = format!("ServiceAttestation-v1\n{nonce}\n{attested_at}\n{service_json}");
+    AttestedService {
+        service_json,
+        proof: AnchorProof {
+            version: 1,
+            nonce: nonce.to_string(),
+            attested_at,
+            signer: attestation_root(),
+            signature: hex::encode(sign_with_seed(&ATTESTATION_ROOT_SEED, input.as_bytes())),
+        },
+    }
+}
 
 struct TestRegistry {
     identity: ServiceIdentity,
@@ -37,12 +71,15 @@ impl ServiceIdentityRegistry for TestRegistry {
 
     async fn service_identity_attested(
         &self,
-        _service_id: &str,
-        _nonce: &str,
+        service_id: &str,
+        nonce: &str,
     ) -> Result<AttestedService, ChainSdkError> {
-        Err(ChainSdkError::Unsupported(
-            "test registry does not provide attestations".into(),
-        ))
+        if service_id != self.identity.service_id {
+            return Err(ChainSdkError::ServiceIdentityNotFound(
+                service_id.to_string(),
+            ));
+        }
+        Ok(service_attestation(&self.identity, nonce))
     }
 
     async fn service_identity_for_verification(
@@ -55,6 +92,7 @@ impl ServiceIdentityRegistry for TestRegistry {
     async fn verify_delegation(
         &self,
         _credential: &[u8],
+        _anchor_proof_roots: &AnchorProofRoots,
     ) -> Result<ServiceBindingVerification, ChainSdkError> {
         Ok(ServiceBindingVerification {
             valid: true,
@@ -385,7 +423,10 @@ async fn signature_verification_and_stateless_signer() {
         ServiceRole::Issuer,
         Some("mail".into()),
     )
-    .unwrap();
+    .unwrap()
+    .with_trust_roots(attestation_roots())
+    .with_expected_authority("authority")
+    .with_min_epoch(1);
     let payload = b"issue:mail";
     let signature = signer
         .sign(&vault, &registry, &resolver, payload)
@@ -489,7 +530,10 @@ async fn key_rotation_uses_a_new_method_and_overlapping_active_bindings() {
         ServiceRole::Issuer,
         Some("mail".into()),
     )
-    .unwrap();
+    .unwrap()
+    .with_trust_roots(attestation_roots())
+    .with_expected_authority("authority")
+    .with_min_epoch(1);
     let signer2 = ServiceSigner::new(
         SERVICE_ID,
         key2,
@@ -497,7 +541,10 @@ async fn key_rotation_uses_a_new_method_and_overlapping_active_bindings() {
         ServiceRole::Issuer,
         Some("mail".into()),
     )
-    .unwrap();
+    .unwrap()
+    .with_trust_roots(attestation_roots())
+    .with_expected_authority("authority")
+    .with_min_epoch(1);
     let signature1 = signer1
         .sign(&vault, &registry, &resolver, b"roll")
         .await
@@ -570,5 +617,73 @@ fn service_signer_shape_validation() {
             Some("mail".into())
         )
         .is_err()
+    );
+}
+
+#[tokio::test]
+async fn service_signer_without_trust_roots_fails_closed() {
+    let vault = MemoryKeystore::new();
+    let (key, public) = generate_key(&vault).await;
+    let doc = document(SERVICE_ID, vec![method(SERVICE_ID, "issuer-mail", public)]);
+    let registry = TestRegistry {
+        identity: default_identity(),
+    };
+    let resolver = TestResolver { document: doc };
+    let signer = ServiceSigner::new(
+        SERVICE_ID,
+        key,
+        ISSUER_MAIL,
+        ServiceRole::Issuer,
+        Some("mail".into()),
+    )
+    .unwrap();
+    let error = signer
+        .sign(&vault, &registry, &resolver, b"issue:mail")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::ConfigError(_)));
+}
+
+#[tokio::test]
+async fn service_signer_rejects_wrong_authority_and_epoch() {
+    let vault = MemoryKeystore::new();
+    let (key, public) = generate_key(&vault).await;
+    let doc = document(SERVICE_ID, vec![method(SERVICE_ID, "issuer-mail", public)]);
+    let registry = TestRegistry {
+        identity: default_identity(),
+    };
+    let resolver = TestResolver { document: doc };
+    let base = ServiceSigner::new(
+        SERVICE_ID,
+        key,
+        ISSUER_MAIL,
+        ServiceRole::Issuer,
+        Some("mail".into()),
+    )
+    .unwrap()
+    .with_trust_roots(attestation_roots());
+
+    assert!(
+        base.clone()
+            .with_expected_authority("wrong-authority")
+            .with_min_epoch(1)
+            .sign(&vault, &registry, &resolver, b"issue:mail")
+            .await
+            .is_err()
+    );
+    assert!(
+        base.clone()
+            .with_expected_authority("authority")
+            .with_min_epoch(2)
+            .sign(&vault, &registry, &resolver, b"issue:mail")
+            .await
+            .is_err()
+    );
+    assert!(
+        base.with_expected_authority("authority")
+            .with_min_epoch(1)
+            .sign(&vault, &registry, &resolver, b"issue:mail")
+            .await
+            .is_ok()
     );
 }

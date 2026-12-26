@@ -607,11 +607,7 @@ async fn enroll_gateway_host(
     let (_host_runtime, host) = open_fixture_host(host_home).await?;
     let hkb = host.current_host_key_binding();
     let claims = sdk
-        .offer_service_host_binding(
-            service_id,
-            &hkb.host_id,
-            &hkb.binding_hash(),
-        )
+        .offer_service_host_binding(service_id, &hkb.host_id, &hkb.binding_hash())
         .await
         .map_err(|error| error.to_string())?;
     if claims.issuer != authority_did {

@@ -13,6 +13,7 @@ use chain_sdk::{
     ServiceIdentityRegistry, ServiceIdentityState, ServiceKind, ServiceRole, ServiceRoleBinding,
     ServiceRoleBindingState,
 };
+use did_sdk::AnchorProofRoots;
 use did_sdk::crypto::ed25519::public_key_from_seed;
 use did_sdk::keyvault_core::crypto::{account_id_to_ss58, ed25519, encode_did_key};
 use did_sdk::keyvault_core::{
@@ -282,7 +283,7 @@ async fn service_attestation_verifies_and_delegation_uses_it() {
         .mount(&server)
         .await;
 
-    let sdk = build_centralized_chain_sdk(&config(&server, Some(root))).unwrap();
+    let sdk = build_centralized_chain_sdk(&config(&server, Some(root.clone()))).unwrap();
     let raw = sdk
         .service_identity_attested("did:web:service.example.com", "service-nonce")
         .await
@@ -308,7 +309,8 @@ async fn service_attestation_verifies_and_delegation_uses_it() {
     )
     .await;
     let credential = serde_json::to_vec(&binding).unwrap();
-    let verification = sdk.verify_delegation(&credential).await.unwrap();
+    let roots = AnchorProofRoots::from_dids([root.clone()]).unwrap();
+    let verification = sdk.verify_delegation(&credential, &roots).await.unwrap();
     assert!(verification.valid, "{:?}", verification.reason);
 }
 

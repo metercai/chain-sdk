@@ -347,6 +347,18 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
         crate::sd::check_credential_status(self, vc).await
     }
 
+    /// Resolve W3C `credentialStatus.anchorId` anchors with AnchorProof verification.
+    ///
+    /// Callers must supply the Host-signed AnchorProof roots. Centralized anchor reads are raw,
+    /// so this is the only status-check path safe for authorization decisions there.
+    async fn check_credential_status_with_roots(
+        &self,
+        vc: &did_sdk::VerifiableCredential,
+        anchor_proof_roots: &did_sdk::AnchorProofRoots,
+    ) -> Result<Option<did_sdk::CredentialStatus>, ChainSdkError> {
+        crate::sd::check_credential_status_with_roots(self, vc, anchor_proof_roots).await
+    }
+
     // ===== 参与方读（两角色均可） =====
 
     /// Discovery/admin read by `participant_id`; not for authorization decisions.
