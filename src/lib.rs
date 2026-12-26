@@ -40,6 +40,7 @@ pub mod did;
 mod did_adapter;
 pub mod error;
 pub mod events;
+pub mod host_license;
 pub mod keys;
 pub mod mock;
 pub mod request_auth;
@@ -82,6 +83,10 @@ pub use did_sdk::{
 };
 pub use error::ChainSdkError;
 pub use events::{EventData, Unsubscribe};
+pub use host_license::{
+    HOST_LICENSE_V2_GRANT_PROFILE, HOST_LICENSE_V2_ISSUE_PURPOSE, HOST_LICENSE_V2_PROFILE,
+    HOST_LICENSE_V2_SCOPE, HostLicenseV2, HostLicenseV2Claims, HostLicenseV2Grant,
+};
 pub use mock::{FailureRule, MockChainSdk, MockState, MockStateHandle};
 pub use sd::{
     SdDisclosure, SdExpected, SdIssueRequest, SdIssuedCredential, SdPresentation,
