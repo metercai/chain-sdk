@@ -1163,6 +1163,27 @@ impl crate::service_identity::ServiceIdentityRegistry for CentralizedChainSdk {
         Ok(attested)
     }
 
+    async fn service_host_binding_attested(
+        &self,
+        service_id: &str,
+        host_id: &str,
+        nonce: &str,
+    ) -> Result<Option<crate::AttestedServiceHostBinding>, ChainSdkError> {
+        Self::validate_attestation_nonce(nonce)?;
+        if service_id.trim().is_empty() || host_id.trim().is_empty() {
+            return Err(ChainSdkError::InvalidArgument(
+                "service_id and host_id must not be empty".into(),
+            ));
+        }
+        let mut url = self.url(&["services", service_id, "host-bindings", host_id, "attested"])?;
+        url.query_pairs_mut().append_pair("nonce", nonce);
+        self.fetch_optional::<crate::AttestedServiceHostBinding>(
+            url,
+            "service_host_binding_attested",
+        )
+        .await
+    }
+
     async fn service_identity_for_verification(
         &self,
         service_id: &str,

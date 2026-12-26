@@ -70,6 +70,7 @@ fn participant_record() -> ParticipantRecord {
 fn service_identity(authority: &str) -> ServiceIdentity {
     ServiceIdentity {
         service_id: "did:web:service.example.com".into(),
+        service_name: None,
         service_kind: ServiceKind::BaseGateway,
         role_bindings: vec![ServiceRoleBinding {
             verification_method: "did:web:service.example.com#service".into(),

@@ -46,6 +46,30 @@ pub struct AttestedService {
     pub proof: AnchorProof,
 }
 
+/// Current chain-owner evidence that a ServiceID↔HostID HostBinding is active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceHostBindingEvidence {
+    /// Exact ServiceID subject.
+    pub service_id: String,
+    /// Exact HostID subject.
+    pub host_id: String,
+    /// Current HostKeyBinding hash covered by the binding.
+    pub host_key_binding_hash: String,
+    /// Hash/id of the active HostBinding record.
+    pub binding_hash: String,
+    /// Optional validity end.
+    pub valid_until: Option<u64>,
+}
+
+/// Nonce-bound chain-owner proof over a ServiceHostBindingEvidence JSON string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestedServiceHostBinding {
+    /// Exact serialized [`ServiceHostBindingEvidence`].
+    pub binding_json: String,
+    /// Chain-owner proof using domain `ServiceHostBindingAttestation-v1`.
+    pub proof: AnchorProof,
+}
+
 /// 参与方记录：`controller_did` ↔ `participant_id` ↔ `operator` 三段式硬绑定（S15）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParticipantRecord {

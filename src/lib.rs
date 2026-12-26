@@ -56,6 +56,7 @@ use async_trait::async_trait;
 
 pub use attestation::{
     ATTESTATION_MAX_CLOCK_SKEW_SECS, verify_attested_participant, verify_attested_service,
+    verify_attested_service_host_binding,
 };
 pub use canonical::canonical_json;
 pub use centralized::CentralizedChainSdk;
@@ -90,15 +91,16 @@ pub use service_identity::{
     ClientServiceBinding, ServiceBindingState, ServiceBindingVerification, ServiceDidWebResolver,
     ServiceIdentity, ServiceIdentityRegistry, ServiceIdentityState, ServiceInstanceBinding,
     ServiceKind, ServiceRole, ServiceRoleBinding, ServiceRoleBindingState, ServiceSigner,
-    validate_service_id, validate_service_role_scope, validate_verification_method,
-    verify_service_did_web_method, verify_service_role_binding, verify_service_role_signature,
+    validate_service_id, validate_service_name, validate_service_role_scope,
+    validate_verification_method, verify_service_did_web_method, verify_service_role_binding,
+    verify_service_role_signature,
 };
 pub use types::{
     AnchorCreateOptions, AnchorProfileClass, AnchorProof, AnchorRecord, AnchorSubject,
     AnchorSummary, AnchorType, AssertionPurpose, AttestedAnchor, AttestedParticipant,
-    AttestedService, BusinessType, ChainRole, DidDocument, DidRecord, Ed25519PublicKey,
-    Ed25519Signature, HealthStatus, HostIdentityAnchorRegistration, ParticipantRecord,
-    Sr25519Signature, VerificationMethod,
+    AttestedService, AttestedServiceHostBinding, BusinessType, ChainRole, DidDocument, DidRecord,
+    Ed25519PublicKey, Ed25519Signature, HealthStatus, HostIdentityAnchorRegistration,
+    ParticipantRecord, ServiceHostBindingEvidence, Sr25519Signature, VerificationMethod,
 };
 
 /// 三个后端共享的构造状态。

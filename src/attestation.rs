@@ -6,7 +6,10 @@ use did_sdk::anchor::AnchorVerificationError;
 use did_sdk::keyvault_core::crypto::{decode_did_key_pubkey, ed25519};
 
 use crate::service_identity::ServiceIdentity;
-use crate::{AttestedParticipant, AttestedService, ChainSdkError, ParticipantRecord};
+use crate::{
+    AttestedParticipant, AttestedService, AttestedServiceHostBinding, ChainSdkError,
+    ParticipantRecord, ServiceHostBindingEvidence,
+};
 
 /// Maximum accepted clock difference for participant/service attestation
 /// timestamps. The nonce remains the primary replay protection; this bounds
@@ -89,7 +92,43 @@ pub fn verify_attested_service(
     Ok(identity)
 }
 
-fn verify_record_proof(
+/// Verify nonce-bound chain-owner Service HostBinding evidence and compare it to the caller's
+/// requested ServiceID and HostRef (HostID + HostKeyBinding hash).
+pub fn verify_attested_service_host_binding(
+    attested: &AttestedServiceHostBinding,
+    expected_service_id: &str,
+    expected_host: &crate::HostRef,
+    expected_nonce: &str,
+    trust_root: &str,
+) -> Result<ServiceHostBindingEvidence, ChainSdkError> {
+    verify_record_proof(
+        "ServiceHostBindingAttestation-v1",
+        &attested.binding_json,
+        &attested.proof,
+        expected_nonce,
+        trust_root,
+    )?;
+    let binding: ServiceHostBindingEvidence = serde_json::from_str(&attested.binding_json)
+        .map_err(|error| {
+            ChainSdkError::AttestationInvalid(format!("service host binding_json: {error}"))
+        })?;
+    if binding.service_id != expected_service_id
+        || binding.host_id != expected_host.host_id
+        || binding.host_key_binding_hash != expected_host.host_key_binding_hash
+    {
+        return Err(ChainSdkError::AttestationInvalid(
+            "service host binding evidence does not match the requested service/HostRef".into(),
+        ));
+    }
+    if binding.binding_hash.trim().is_empty() {
+        return Err(ChainSdkError::AttestationInvalid(
+            "service host binding evidence has an empty binding hash".into(),
+        ));
+    }
+    Ok(binding)
+}
+
+pub(crate) fn verify_record_proof(
     domain: &str,
     record_json: &str,
     proof: &crate::AnchorProof,

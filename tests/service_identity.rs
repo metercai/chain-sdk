@@ -3,12 +3,12 @@
 
 use async_trait::async_trait;
 use chain_sdk::{
-    AnchorProof, AttestedService, ChainSdkError, DidDocument, ServiceBindingVerification,
-    ServiceDidWebResolver, ServiceIdentity, ServiceIdentityRegistry, ServiceIdentityState,
-    ServiceKind, ServiceRole, ServiceRoleBinding, ServiceRoleBindingState, ServiceSigner,
-    VerificationMethod, validate_service_id, validate_service_role_scope,
-    validate_verification_method, verify_service_did_web_method, verify_service_role_binding,
-    verify_service_role_signature,
+    AnchorProof, AttestedService, AttestedServiceHostBinding, ChainSdkError, DidDocument, HostRef,
+    ServiceBindingVerification, ServiceDidWebResolver, ServiceHostBindingEvidence, ServiceIdentity,
+    ServiceIdentityRegistry, ServiceIdentityState, ServiceKind, ServiceRole, ServiceRoleBinding,
+    ServiceRoleBindingState, ServiceSigner, VerificationMethod, validate_service_id,
+    validate_service_role_scope, validate_verification_method, verify_service_did_web_method,
+    verify_service_role_binding, verify_service_role_signature,
 };
 use did_sdk::AnchorProofRoots;
 use did_sdk::keyvault_core::crypto::ed25519::sign_with_seed;
@@ -32,6 +32,15 @@ fn attestation_root() -> String {
 
 fn attestation_roots() -> AnchorProofRoots {
     AnchorProofRoots::from_dids([attestation_root()]).unwrap()
+}
+
+fn executing_host() -> HostRef {
+    let key = SigningKey::from_bytes(&[0x42; 32]);
+    HostRef {
+        host_id: encode_did_key(&key.verifying_key().to_bytes()),
+        host_key_binding_hash:
+            "blake2b:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+    }
 }
 
 fn service_attestation(identity: &ServiceIdentity, nonce: &str) -> AttestedService {
@@ -80,6 +89,42 @@ impl ServiceIdentityRegistry for TestRegistry {
             ));
         }
         Ok(service_attestation(&self.identity, nonce))
+    }
+
+    async fn service_host_binding_attested(
+        &self,
+        service_id: &str,
+        host_id: &str,
+        nonce: &str,
+    ) -> Result<Option<AttestedServiceHostBinding>, ChainSdkError> {
+        if service_id != self.identity.service_id || host_id != executing_host().host_id {
+            return Ok(None);
+        }
+        let evidence = ServiceHostBindingEvidence {
+            service_id: service_id.to_string(),
+            host_id: host_id.to_string(),
+            host_key_binding_hash: executing_host().host_key_binding_hash,
+            binding_hash:
+                "blake2b:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            valid_until: None,
+        };
+        let binding_json = serde_json::to_string(&evidence).unwrap();
+        let attested_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let input =
+            format!("ServiceHostBindingAttestation-v1\n{nonce}\n{attested_at}\n{binding_json}");
+        Ok(Some(AttestedServiceHostBinding {
+            binding_json,
+            proof: AnchorProof {
+                version: 1,
+                nonce: nonce.to_string(),
+                attested_at,
+                signer: attestation_root(),
+                signature: hex::encode(sign_with_seed(&ATTESTATION_ROOT_SEED, input.as_bytes())),
+            },
+        }))
     }
 
     async fn service_identity_for_verification(
@@ -141,6 +186,7 @@ fn binding(
 fn identity(bindings: Vec<ServiceRoleBinding>) -> ServiceIdentity {
     ServiceIdentity {
         service_id: SERVICE_ID.into(),
+        service_name: None,
         service_kind: ServiceKind::BaseGateway,
         role_bindings: bindings,
         state: ServiceIdentityState::Active,
@@ -426,7 +472,8 @@ async fn signature_verification_and_stateless_signer() {
     .unwrap()
     .with_trust_roots(attestation_roots())
     .with_expected_authority("authority")
-    .with_min_epoch(1);
+    .with_min_epoch(1)
+    .with_host_ref(executing_host());
     let payload = b"issue:mail";
     let signature = signer
         .sign(&vault, &registry, &resolver, payload)
@@ -533,7 +580,8 @@ async fn key_rotation_uses_a_new_method_and_overlapping_active_bindings() {
     .unwrap()
     .with_trust_roots(attestation_roots())
     .with_expected_authority("authority")
-    .with_min_epoch(1);
+    .with_min_epoch(1)
+    .with_host_ref(executing_host());
     let signer2 = ServiceSigner::new(
         SERVICE_ID,
         key2,
@@ -544,7 +592,8 @@ async fn key_rotation_uses_a_new_method_and_overlapping_active_bindings() {
     .unwrap()
     .with_trust_roots(attestation_roots())
     .with_expected_authority("authority")
-    .with_min_epoch(1);
+    .with_min_epoch(1)
+    .with_host_ref(executing_host());
     let signature1 = signer1
         .sign(&vault, &registry, &resolver, b"roll")
         .await
@@ -661,7 +710,8 @@ async fn service_signer_rejects_wrong_authority_and_epoch() {
         Some("mail".into()),
     )
     .unwrap()
-    .with_trust_roots(attestation_roots());
+    .with_trust_roots(attestation_roots())
+    .with_host_ref(executing_host());
 
     assert!(
         base.clone()
@@ -682,6 +732,56 @@ async fn service_signer_rejects_wrong_authority_and_epoch() {
     assert!(
         base.with_expected_authority("authority")
             .with_min_epoch(1)
+            .sign(&vault, &registry, &resolver, b"issue:mail")
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn service_signer_requires_active_host_binding_for_executing_host() {
+    let vault = MemoryKeystore::new();
+    let (key, public) = generate_key(&vault).await;
+    let doc = document(SERVICE_ID, vec![method(SERVICE_ID, "issuer-mail", public)]);
+    let registry = TestRegistry {
+        identity: default_identity(),
+    };
+    let resolver = TestResolver { document: doc };
+    let signer = ServiceSigner::new(
+        SERVICE_ID,
+        key,
+        ISSUER_MAIL,
+        ServiceRole::Issuer,
+        Some("mail".into()),
+    )
+    .unwrap()
+    .with_trust_roots(attestation_roots())
+    .with_expected_authority("authority")
+    .with_min_epoch(1);
+
+    // The configured HostRef is mandatory and must match the attested active binding.
+    assert!(
+        signer
+            .clone()
+            .sign(&vault, &registry, &resolver, b"issue:mail")
+            .await
+            .is_err()
+    );
+    let other_key = SigningKey::from_bytes(&[0x43; 32]);
+    assert!(
+        signer
+            .clone()
+            .with_host_ref(HostRef {
+                host_id: encode_did_key(&other_key.verifying_key().to_bytes()),
+                host_key_binding_hash: executing_host().host_key_binding_hash,
+            })
+            .sign(&vault, &registry, &resolver, b"issue:mail")
+            .await
+            .is_err()
+    );
+    assert!(
+        signer
+            .with_host_ref(executing_host())
             .sign(&vault, &registry, &resolver, b"issue:mail")
             .await
             .is_ok()

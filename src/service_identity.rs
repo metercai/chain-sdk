@@ -16,7 +16,7 @@ use did_sdk::keyvault_core::{KeyId, KeyVault};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ChainSdkError;
-use crate::{DidDocument, Ed25519Signature};
+use crate::{DidDocument, Ed25519Signature, HostRef};
 
 /// Service category; ServiceID semantics follow D13.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -147,6 +147,9 @@ impl ServiceRoleBinding {
 pub struct ServiceIdentity {
     /// Stable, canonical `did:web` ServiceID (no fragment).
     pub service_id: String,
+    /// Human-readable service name for identification/audit; never an authorization input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_name: Option<String>,
     /// Service category.
     pub service_kind: ServiceKind,
     /// Role/scope authorization bindings, keyed by full verification method DID URL.
@@ -217,6 +220,22 @@ pub trait ServiceIdentityRegistry: Send + Sync {
         service_id: &str,
     ) -> Result<ServiceIdentity, ChainSdkError>;
 
+    /// Read and attest the active Service HostBinding for this exact ServiceID+HostRef.
+    ///
+    /// The evidence must be bound to `nonce`, signed by the Host trust-root-anchored
+    /// chain-owner signer, and include the current `host_key_binding_hash`. A missing or
+    /// inactive binding is `Ok(None)`; transport failures propagate (fail closed).
+    async fn service_host_binding_attested(
+        &self,
+        _service_id: &str,
+        _host_id: &str,
+        _nonce: &str,
+    ) -> Result<Option<crate::AttestedServiceHostBinding>, ChainSdkError> {
+        Err(ChainSdkError::Unsupported(
+            "registry does not provide attested Service HostBinding status".into(),
+        ))
+    }
+
     /// Verify a service identity credential against the registry's authority/revocation state.
     ///
     /// The registry state must be read through an attested service read verified against
@@ -236,6 +255,20 @@ pub trait ServiceDidWebResolver: Send + Sync {
         &self,
         service_id: &str,
     ) -> Result<DidDocument, ChainSdkError>;
+}
+
+/// Validate an optional human-readable ServiceName (display metadata only).
+pub fn validate_service_name(service_name: &str) -> Result<(), ChainSdkError> {
+    if service_name.is_empty()
+        || service_name.trim() != service_name
+        || service_name.chars().count() > 128
+        || service_name.chars().any(char::is_control)
+    {
+        return Err(ChainSdkError::InvalidArgument(
+            "service_name must be 1..=128 trimmed characters without control characters".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Validate that `service_id` is a canonical, bare `did:web` DID (no fragment or query).
@@ -468,6 +501,8 @@ pub struct ServiceSigner {
     pub expected_authority: Option<String>,
     /// Minimum delegation epoch accepted on the matched ServiceRoleBinding.
     pub min_epoch: u64,
+    /// Executing HostRef; every sign proves an active Service HostBinding for this exact Host.
+    pub host_ref: Option<HostRef>,
 }
 
 impl ServiceSigner {
@@ -493,6 +528,7 @@ impl ServiceSigner {
             trust_roots: None,
             expected_authority: None,
             min_epoch: 0,
+            host_ref: None,
         })
     }
 
@@ -514,6 +550,13 @@ impl ServiceSigner {
     #[must_use]
     pub fn with_min_epoch(mut self, epoch: u64) -> Self {
         self.min_epoch = epoch;
+        self
+    }
+
+    /// Require an active Service HostBinding for this exact executing HostRef.
+    #[must_use]
+    pub fn with_host_ref(mut self, host_ref: HostRef) -> Self {
+        self.host_ref = Some(host_ref);
         self
     }
 
@@ -554,6 +597,39 @@ impl ServiceSigner {
             &self.service_id,
             &nonce,
             &attested.proof.signer,
+        )?;
+        let host_ref = self.host_ref.as_ref().ok_or_else(|| {
+            ChainSdkError::ConfigError(
+                "ServiceSigner requires HostRef; refusing to sign without a live Service HostBinding"
+                    .into(),
+            )
+        })?;
+        let host_nonce = {
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes).map_err(|error| {
+                ChainSdkError::ChainUnavailable(format!("nonce entropy: {error}"))
+            })?;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+        };
+        let host_attested = registry
+            .service_host_binding_attested(&self.service_id, &host_ref.host_id, &host_nonce)
+            .await?
+            .ok_or_else(|| {
+                ChainSdkError::ServiceIdentityBindingInvalid(
+                    "no active Service HostBinding for the executing HostRef".into(),
+                )
+            })?;
+        if !trust_roots.contains(&host_attested.proof.signer) {
+            return Err(ChainSdkError::AttestationInvalid(
+                "Service HostBinding attestation signer is not a trusted Host root".into(),
+            ));
+        }
+        crate::verify_attested_service_host_binding(
+            &host_attested,
+            &self.service_id,
+            host_ref,
+            &host_nonce,
+            &host_attested.proof.signer,
         )?;
         let document = resolver.resolve_service_document(&self.service_id).await?;
         let binding = verify_service_role_binding(
