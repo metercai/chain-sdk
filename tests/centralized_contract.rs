@@ -323,12 +323,12 @@ async fn attested_anchor_missing_and_service_identity_missing_are_not_found() {
         .mount(&server)
         .await;
 
-    let signer = chain_sdk::keyvault_core::crypto::encode_did_key(
+    let _signer = chain_sdk::keyvault_core::crypto::encode_did_key(
         &chain_sdk::keyvault_core::crypto::ed25519_dalek::SigningKey::from_bytes(&[0x11; 32])
             .verifying_key()
             .to_bytes(),
     );
-    let mut cfg = config(&server, 0);
+    let cfg = config(&server, 0);
     let sdk = build_centralized_chain_sdk(&cfg).unwrap();
     let error = sdk
         .get_anchor_attested("missing", "nonce")
@@ -415,7 +415,7 @@ async fn verification_anchor_read_uses_dynamic_attestation() {
         .mount(&server)
         .await;
 
-    let mut cfg = config(&server, 0);
+    let cfg = config(&server, 0);
     let sdk = build_centralized_chain_sdk(&cfg).unwrap();
     let record = sdk.get_anchor_for_verification("a1").await.unwrap();
     assert_eq!(record.anchor_id, "a1");

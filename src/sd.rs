@@ -1116,6 +1116,7 @@ impl SelectiveDisclosure for crate::centralized::CentralizedChainSdk {
 
 #[cfg(test)]
 mod root_aware_verification_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
     use super::*;
     use did_sdk::keyvault_core::crypto::ed25519::sign_with_seed;
     use did_sdk::keyvault_core::crypto::encode_did_key;
