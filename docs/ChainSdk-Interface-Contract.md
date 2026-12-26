@@ -4,7 +4,7 @@
 
 | Item | Value |
 |---|---|
-| Package | `chain-sdk` `0.7.0` (single base: `did-sdk` `0.7.0`, re-exported with `did_sdk::keyvault_core`) |
+| Package | `chain-sdk` `0.8.0` (single base: `did-sdk` `0.8.0`, re-exported with `did_sdk::keyvault_core`) |
 | Document date | 2026-12-26 |
 | Status | Normative |
 | Backends | `Mock`, `Centralized`; the `Chain` backend is not implemented |
@@ -398,7 +398,7 @@ transport fetch failure up to 3 attempts, and caches for 60 seconds (at most 256
 `with_cache_ttl(Duration::ZERO)` disables). Centralized write authentication, error body and wire
 semantics are defined by the Centralized Chain Service Contract; chain-sdk signs the
 `ChainOwnerRequest-v2` canonical envelope with the `chain-account/` key. Build is Rust 1.88, edition
-2024; did-sdk 0.7.0 is Cargo.lock-pinned. The opt-in `development-chain-owner-roots` and
+2024; did-sdk 0.8.0 is Cargo.lock-pinned. The opt-in `development-chain-owner-roots` and
 `test-host-provider` features forward did-sdk fixtures/injected Host providers and are test-only.
 
 ### 8.2 Errors

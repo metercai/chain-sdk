@@ -4,7 +4,7 @@
 
 | 项目 | 值 |
 |---|---|
-| 包 | `chain-sdk` `0.7.0`（单一基础：`did-sdk` `0.7.0`，随 `did_sdk::keyvault_core` 重新导出） |
+| 包 | `chain-sdk` `0.8.0`（单一基础：`did-sdk` `0.8.0`，随 `did_sdk::keyvault_core` 重新导出） |
 | 文档日期 | 2026-12-26 |
 | 状态 | 规范性 |
 | 后端 | `Mock`、`Centralized`；`Chain` 后端未实现 |
@@ -383,7 +383,7 @@ non-global host，响应体限制为 1 MiB，检查文档 id，对传输层 fetc
 60 秒（最多 256 项；`with_cache_ttl(Duration::ZERO)` 禁用缓存）。Centralized 写认证、
 错误体与线协议语义由 Centralized Chain Service Contract 定义；chain-sdk 用
 `chain-account/` 密钥签名 `ChainOwnerRequest-v2` 规范信封。构建使用 Rust 1.88、edition
-2024；did-sdk 0.7.0 由 Cargo.lock 固定。可选的 `development-chain-owner-roots` 与
+2024；did-sdk 0.8.0 由 Cargo.lock 固定。可选的 `development-chain-owner-roots` 与
 `test-host-provider` feature 转发 did-sdk fixture/注入的 Host provider，仅用于测试。
 
 ### 8.2 错误
