@@ -86,6 +86,7 @@ pub use events::{EventData, Unsubscribe};
 pub use host_license::{
     HOST_LICENSE_V2_GRANT_PROFILE, HOST_LICENSE_V2_ISSUE_PURPOSE, HOST_LICENSE_V2_PROFILE,
     HOST_LICENSE_V2_SCOPE, HostLicenseV2, HostLicenseV2Claims, HostLicenseV2Grant,
+    complete_host_license_v2_grant,
 };
 pub use mock::{FailureRule, MockChainSdk, MockState, MockStateHandle};
 pub use sd::{

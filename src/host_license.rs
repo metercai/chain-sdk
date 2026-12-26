@@ -6,7 +6,7 @@
 //! licensed Host execution proof over the same claims input. Root and Host currentness remain
 //! caller policy, as before.
 
-use did_sdk::host::{HostExecutionProof, HostRef};
+use did_sdk::host::{HostContext, HostExecutionProof, HostRef};
 use serde::{Deserialize, Serialize};
 
 use crate::service_identity::{
@@ -183,6 +183,40 @@ impl HostLicenseV2Grant {
         )?;
         Ok(())
     }
+}
+
+/// Complete a HostLicense v2 grant with the licensed Host's execution proof.
+///
+/// The caller supplies the chain-owner-attested ServiceIdentity and live did:web document used
+/// to verify the platform ServiceSigner signature. The licensed Host must be the grant's named
+/// subject; it signs the same canonical claims input.
+pub fn complete_host_license_v2_grant(
+    licensed_host: &HostContext,
+    grant: &HostLicenseV2Grant,
+    identity: &ServiceIdentity,
+    document: &DidDocument,
+    now: u64,
+) -> Result<HostLicenseV2, ChainSdkError> {
+    grant.verify_issuer_signature(identity, document, now)?;
+    if grant.claims.issuer_host != licensed_host.host_ref()
+        || grant.claims.host_id != licensed_host.host_id()
+    {
+        return Err(ChainSdkError::InvalidArgument(
+            "HostLicense v2 grant is not bound to this licensed HostRef".into(),
+        ));
+    }
+    let input = grant.claims.signing_input()?;
+    let subject_host_proof = licensed_host
+        .sign_execution(HOST_LICENSE_V2_ISSUE_PURPOSE, &input)
+        .map_err(|error| {
+            ChainSdkError::InvalidArgument(format!("HostLicense v2 Host proof: {error}"))
+        })?;
+    Ok(HostLicenseV2 {
+        profile: HOST_LICENSE_V2_PROFILE.into(),
+        claims: grant.claims.clone(),
+        issuer_signature: grant.issuer_signature.clone(),
+        subject_host_proof,
+    })
 }
 
 /// Complete HostLicense v2 Provider credential.
