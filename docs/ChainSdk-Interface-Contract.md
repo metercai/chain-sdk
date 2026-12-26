@@ -1,5 +1,7 @@
 # ChainSdk Interface Contract
 
+**English** | [简体中文](ChainSdk-Interface-Contract.zh-CN.md)
+
 | Item | Value |
 |---|---|
 | Package | `chain-sdk` `0.7.0` (single base: `did-sdk` `0.7.0`, re-exported with `did_sdk::keyvault_core`) |
@@ -14,6 +16,7 @@ key storage and verification mechanics this contract consumes.
 
 ## Related contracts
 
+- [Trusted-Service-Environment (English)](https://github.com/metercai/chain-owner/blob/main/docs/guides/Trusted-Service-Environment.en.md) — the cross-contract trust model for Principal, Key, Role, Credential, Anchor, VC and Proof.
 - [DidSdk Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) — DID/VC/SD primitives, the Host runtime and signed `host-trust-roots` document, AnchorProof and Host evidence types and their verification rules.
 - [ChainOwnerSdk Interface Contract](https://github.com/metercai/chain-owner/blob/main/docs/ChainOwnerSdk-Interface-Contract.md) — governance and service-registry administration.
 - [Centralized Chain Service Contract](https://github.com/metercai/chain-owner/blob/main/docs/CentralizedChain-Service-Contract.md) — the HTTP/WS service, wire protocol and error codes used by `Centralized`.
@@ -29,8 +32,7 @@ chain governance are outside this crate.
 - **Host identity.** HostID = HostDID = the Host's Ed25519 `did:key`. A Host has one self-signed
   `HostKeyBinding` (`host.key-binding/v2`); there is no separate Host DID, generation or rotation
   chain. `HostRef { host_id, host_key_binding_hash }` identifies a Host and its current binding.
-  `HostExecutionProof` is a Host-signed `host.execution-proof/v2` proof over a purpose and payload
-  hash.
+  `HostExecutionProof` is a Host-signed `host.execution-proof/v2` proof over a purpose and payload hash.
 - **Service identity.** A ServiceID is a stable, canonical, bare `did:web` DID. Its DID document
   publishes verification methods and relationships; chain-owner records `ServiceRoleBinding`s
   (method, role, scope, state, authority, epoch, validity). A role binding carries no Host;
@@ -135,8 +137,7 @@ over the domain-separated `AnchorProof-v1\n{nonce}\n{attested_at}\n{anchor_json}
 `did:key`. The did-sdk path also performs the relevant claim, lifecycle and VC-binding checks
 (`IssuedVcClaimVerifier`, `verify_anchor_active`, `verify_vc_anchor_binding`). chain-sdk adds
 issuer-participant, service-binding and credential-status policy checks. A raw response is
-untrusted until these checks pass; no code path may fall back to a configured or compile-time
-scalar root.
+untrusted until these checks pass; no code path may fall back to a configured or compile-time scalar root.
 
 ### 4.2 Anchor and Host identity reads
 
