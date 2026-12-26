@@ -1,4 +1,4 @@
-//! G8 attestation verification for consuming SDKs.
+//! chain-owner attestation verification for consuming SDKs.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

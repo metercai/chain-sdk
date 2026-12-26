@@ -17,7 +17,7 @@ pub use did_sdk::anchor::{
 pub struct HostIdentityAnchorRegistration {
     /// Newly created anchor id.
     pub anchor_id: String,
-    /// Chain-owner G8 attestation over the stored HostIdentityAnchor record.
+    /// Chain-owner attestation over the stored HostIdentityAnchor record.
     pub attested_anchor: AttestedAnchor,
 }
 

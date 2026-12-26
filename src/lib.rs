@@ -278,7 +278,7 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
         anchor_id: &str,
     ) -> Result<AnchorRecord, ChainSdkError>;
 
-    /// G8：按 `anchor_id` 获取带 nonce 的 chain-owner attestation。
+    /// chain-owner：按 `anchor_id` 获取带 nonce 的 chain-owner attestation。
     async fn get_anchor_attested(
         &self,
         anchor_id: &str,
@@ -300,11 +300,11 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
         ))
     }
 
-    /// Request a fresh G8-signed Host currentness status for `host_id`.
+    /// Request a fresh chain-owner-signed Host currentness status for `host_id`.
     ///
     /// The returned wrapper is unverified chain-owner evidence. Client-side verification
-    /// must happen locally with the did-sdk preloaded chain-owner root bundle and the local
-    /// HostID generation pin; a chain-sdk proxy must not decide trust.
+    /// must happen locally against the Host's trusted AnchorProofRoots and the current
+    /// HostKeyBinding/HostRef; a chain-sdk proxy must not decide trust.
     async fn get_host_identity_status(
         &self,
         _host_id: &str,

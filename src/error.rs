@@ -86,7 +86,7 @@ pub enum ChainSdkError {
     /// `_sd_alg` 不是受支持的算法。
     #[error("Unsupported SD algorithm: {0}")]
     SdAlgUnsupported(String),
-    /// G8 attestation 校验失败。
+    /// chain-owner attestation 校验失败。
     #[error("Attestation invalid: {0}")]
     AttestationInvalid(String),
     /// 配置错误。
@@ -104,7 +104,7 @@ pub enum ChainSdkError {
     /// HostIdentityAnchor or currentness proof is invalid.
     #[error("Host identity invalid: {0}")]
     HostIdentityInvalid(String),
-    /// HostIdentityAnchor current pointer/generation or authority state conflicts.
+    /// HostIdentityAnchor current pointer/currentness or authority state conflicts.
     #[error("Host identity conflict: {0}")]
     HostIdentityConflict(String),
     /// HostBinding authority was rejected.
