@@ -198,18 +198,20 @@ pub trait ServiceIdentityRegistry: Send + Sync {
     /// Discovery read of the service identity; not for authorization decisions.
     async fn service_identity(&self, service_id: &str) -> Result<ServiceIdentity, ChainSdkError>;
 
-    /// Attested service-identity read (Centralized). The registry must verify
-    /// the proof against its configured trust root before returning.
+    /// Raw nonce-bound service-identity evidence from chain-owner (Centralized).
+    ///
+    /// The caller must verify it with `ServiceSigner::sign` (which requires
+    /// AnchorProofRoots) or `verify_attested_service` + a trusted signer root.
     async fn service_identity_attested(
         &self,
         service_id: &str,
         nonce: &str,
     ) -> Result<crate::AttestedService, ChainSdkError>;
 
-    /// Authenticated service-identity read for authorization decisions.
+    /// Raw legacy service-identity read; Centralized does not verify its attestation.
     ///
-    /// Centralized uses a fresh nonce and verifies the chain-owner
-    /// attestation; missing trust root or invalid proof fails closed.
+    /// Do not use for authorization. Use `ServiceSigner::sign` (requires AnchorProofRoots)
+    /// with `service_identity_attested`, or verify the attested record before deciding.
     async fn service_identity_for_verification(
         &self,
         service_id: &str,

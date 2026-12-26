@@ -260,11 +260,11 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
     /// 每个后端必须显式实现，避免缓存实现在验证路径上意外复用 TTL 数据。
     async fn get_anchor_fresh(&self, anchor_id: &str) -> Result<AnchorRecord, ChainSdkError>;
 
-    /// Authenticated anchor read used by verification/status decisions.
+    /// Raw legacy anchor read for trusted in-process backends only.
     ///
-    /// Implementations must not use an unsigned/unauthorised read for a
-    /// security decision. Mock may return its in-process trusted state;
-    /// Centralized must use the G8 attested path.
+    /// Centralized parses the chain-owner response WITHOUT AnchorProof or claim verification.
+    /// Authorization callers must use `get_anchor_attested_evidence` + did-ddk `AnchorVerifier`
+    /// against AnchorProofRoots (or `verify_sd_presentation_with_roots`).
     async fn get_anchor_for_verification(
         &self,
         anchor_id: &str,

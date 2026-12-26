@@ -415,7 +415,6 @@ checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 [[package]]
 name = "did-sdk"
 version = "0.7.0"
-source = "git+https://github.com/metercai/did-sdk?branch=main#9d485b7f020e20674174d462c1955cc163072b5b"
 dependencies = [
  "argon2",
  "async-lock",
@@ -448,7 +447,6 @@ dependencies = [
 [[package]]
 name = "did-sdk-host-platform"
 version = "0.1.0"
-source = "git+https://github.com/metercai/did-sdk?branch=main#9d485b7f020e20674174d462c1955cc163072b5b"
 dependencies = [
  "windows-sys 0.61.2",
 ]
