@@ -7,6 +7,11 @@
 > **当前状态：chain-sdk `0.8.0`（did-sdk `0.8.0` 统一 store / HostRuntime / AnchorVerifier / ServiceID did:web role_bindings / EmailBinding v2）。**
 > Mock 和 Centralized 是已实现后端；Substrate `Chain` 后端不在本版本中（保留配置字段）。
 >
+> **Phase 1 新增（Person Provider Registry 只读）：** `person_providers` / `person_provider` /
+> `default_person_provider` 及 `*_attested` 原始 nonce 证据、`*_with_roots` fresh-nonce /
+> AnchorProof 验证读取（仅 `Centralized`）。只登记 Provider 元数据，不含 Person 数据，也不
+> 定义 Service 信任策略：`accepted_provider_ids` / `minimum_assurance` 由调用方决定。
+>
 > **0.4.0 breaking changes:** 写请求使用 v2 签名（method/path/query/op/timestamp/nonce/canonical body）；所有 controller 变更要求 new-controller proof；`authorized_domains` 仅 root 可更新；service-scoped 锚（EmailBinding/KeyEncryption/DomainControl）强制 `service_id`；host-profile VC 签发在创建 anchor 前确认 anchor intent；participant/service 验证消费 CS-2 attested 读取。不保留旧 did-sdk/chain-sdk 兼容层或旧写请求签名。
 > **0.5.1 patch:** `examples/mini_cli.rs` 的 service bootstrap 改用 chain-owner request-auth v2；库 API 无变化。
 > **0.7.0:** ServiceID did:web role bindings、Host trust-roots 与 AnchorVerifier、统一 DidStore/HostRuntime、EmailBinding v2/X25519；移除 KeyEncryption/旧 ServiceDID 本地身份 API。

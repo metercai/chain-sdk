@@ -5,7 +5,7 @@
 | Item | Value |
 |---|---|
 | Package | `chain-sdk` `0.8.0` (single base: `did-sdk` `0.8.0`, re-exported with `did_sdk::keyvault_core`) |
-| Document date | 2026-12-26 |
+| Document date | 2026-12-28 |
 | Status | Normative |
 | Backends | `Mock`, `Centralized`; the `Chain` backend is not implemented |
 
@@ -26,8 +26,9 @@ key storage and verification mechanics this contract consumes.
 `chain-sdk` is a server-side Rust library on the single did-sdk base. It re-exports `did_sdk` and
 `did_sdk::keyvault_core` and adds the `ChainSdk` trait, anchor/participant/DID access and writes,
 assertion signing, events, `did:web` resolution, ServiceID checks and `ServiceSigner`, SD
-issuance/verification with chain anchors, and HostLicense v2. Service-registry administration and
-chain governance are outside this crate.
+issuance/verification with chain anchors, and HostLicense v2. v0.9 adds discovery and attested
+evidence reads for chain-owner's Person Provider Registry (Provider metadata only, no Person
+data). Service-registry administration and chain governance are outside this crate.
 
 - **Host identity.** HostID = HostDID = the Host's Ed25519 `did:key`. A Host has one self-signed
   `HostKeyBinding` (`host.key-binding/v2`); there is no separate Host DID, generation or rotation
@@ -72,8 +73,8 @@ check.
 
 | Backend | Behavior |
 |---|---|
-| `Mock` | Fully in-process trusted test/diagnostic authority. Raw anchor/participant attestations and Host identity-status reads are `Unsupported`; HostBinding register/offer/issue and `ServiceIdentityRegistry` are unsupported. Mock SD verification uses trusted in-process state and `verify_sd_presentation_with_roots` ignores its roots and delegates to that path. |
-| `Centralized` | Reads, writes and events over the configured HTTPS chain service and its WebSocket stream. Received anchor/participant/service evidence is raw until verified against roots. |
+| `Mock` | Fully in-process trusted test/diagnostic authority. Raw anchor/participant attestations, Host identity-status reads and all Person Provider Registry reads are `Unsupported`; HostBinding register/offer/issue and `ServiceIdentityRegistry` are unsupported. Mock SD verification uses trusted in-process state and `verify_sd_presentation_with_roots` ignores its roots and delegates to that path. |
+| `Centralized` | Reads, writes and events over the configured HTTPS chain service and its WebSocket stream. Received anchor/participant/service/person-provider evidence is raw until verified against roots. |
 | `Chain` | Not implemented; there is no chain-node/subxt dependency. |
 
 Writes (`create_anchor`, `create_anchor_with_options`, `revoke_anchor`, `renew_anchor`,
@@ -94,7 +95,8 @@ requires `issuer_signing`. Centralized verifies the new-controller governance pr
   backend; transport failures are returned as `HealthStatus { healthy: false, .. }`.
 - **Discovery reads (never authorization inputs).** `get_participant`, `get_participant_by_did`,
   `list_participants`, `get_anchor`, `get_anchor_fresh`, `list_anchors`,
-  `list_anchors_by_subject`, `resolve_did` and `ServiceIdentityRegistry::service_identity`.
+  `list_anchors_by_subject`, `resolve_did`, `ServiceIdentityRegistry::service_identity` and
+  `person_providers`, `person_provider`, `default_person_provider`.
   `get_anchor` may be cached in Centralized (`cache_ttl_secs`); `get_anchor_fresh` bypasses that
   cache. `list_anchors_by_subject` requires a non-empty subject and returns the public,
   subject-scoped `AnchorSummary`; unscoped `list_anchors` is deprecated because chain-owner rejects
@@ -151,8 +153,9 @@ untrusted until these checks pass; no code path may fall back to a configured or
 
 ### 4.3 Attested participant, service and Service HostBinding evidence
 
-Chain-owner signs exact JSON in distinct domains: `ParticipantAttestation-v1`, `ServiceAttestation-v1`
-and `ServiceHostBindingAttestation-v1`, each as `{domain}\n{nonce}\n{attested_at}\n{record_json}`.
+Chain-owner signs exact JSON in distinct domains: `ParticipantAttestation-v1`, `ServiceAttestation-v1`,
+`ServiceHostBindingAttestation-v1`, `PersonProviderAttestation-v1` and
+`PersonProviderListAttestation-v1`, each as `{domain}\n{nonce}\n{attested_at}\n{record_json}`.
 Centralized raw reads are `get_participant_attested(participant_id, nonce)`,
 `get_participant_by_did_attested(did, nonce)`, and through `ServiceIdentityRegistry`
 `service_identity_attested(service_id, nonce)` and
@@ -192,6 +195,47 @@ with `get_anchor_attested_evidence` + did-sdk `AnchorVerifier`, or
 parse the returned record. No-roots `verify_sd_presentation` is Mock-only or rejected by
 Centralized; no-roots `check_credential_status` is raw legacy (§7.3). Root-aware SD verification
 never calls these helpers. Unsigned discovery reads likewise must not be used for issuer, service, VC-acceptance or any other authorization decision.
+
+### 4.5 Person Provider Registry evidence
+
+`PersonProviderRecord` is chain-owner's Provider discovery record with `provider_id`,
+`display_name`, `service_id`, `verification_method`, `assurance` (list), `auth_endpoint`,
+optional `auth_metadata`, `state` (`active`, `suspended`, `revoked`), `is_default` (wire field
+`default`), `revision`, `valid_from`, `valid_until` (null = no expiry), `created_at` and
+`updated_at`. It carries Provider metadata only: no PersonID, address, PersonIdentityCredential
+or Person profile data. `is_active_at(now)` is true only for `state == Active` and a validity
+window containing `now` (inclusive; no expiry when `None`).
+
+The `ChainSdk` discovery reads are `person_providers()` (`GET /person-providers`, active records
+locally re-filtered by `is_active_at`), `person_provider(provider_id)` (any state; missing →
+`PersonProviderNotFound`) and `default_person_provider()` (`Ok(None)` when there is no active
+default). They are unsigned discovery reads and never authorization inputs. `provider_id` shape
+validation is `validate_person_provider_id`: a canonical bare did:web ServiceID or 1–128 ASCII
+letters/digits with internal `.`, `_`, `-`; `default` and `attested` are reserved.
+
+Raw attested reads return unverified evidence: `person_providers_attested(nonce)` →
+`AttestedPersonProviderList { providers_json, proof }`, `person_provider_attested(provider_id,
+nonce)` → `AttestedPersonProvider { provider_json, proof }`, and
+`default_person_provider_attested(nonce)` → `Option<AttestedPersonProvider>` (no active default
+is `Ok(None)`). Domains are `PersonProviderListAttestation-v1` and
+`PersonProviderAttestation-v1` over `{domain}\n{nonce}\n{attested_at}\n{json}`.
+
+`verify_attested_person_provider(attested, expected_provider_id: Option<&str>, expected_nonce,
+trust_root)` and `verify_attested_person_provider_list(attested, expected_nonce, trust_root)`
+apply the same proof checks as §4.3 (version 1, nonce, signer, ±300 s freshness, Ed25519 over
+the exact JSON) and parse the record/list; the record helper also checks the expected
+`provider_id` when supplied. `person_providers_with_roots(anchor_proof_roots)`,
+`person_provider_with_roots(provider_id, anchor_proof_roots)` and
+`default_person_provider_with_roots(anchor_proof_roots)` generate a fresh nonce, require
+`proof.signer` in the roots supplied by the caller, and verify through these helpers. The list
+variants return only records active at local verification time. `person_provider_with_roots`
+returns any lifecycle state.
+
+The registry is discovery/verification only. It never supplies or implies Service trust:
+`accepted_provider_ids` and `minimum_assurance` remain the Service's own policy (for example
+did-sdk `PersonProviderPolicy`), and the default flag is only an App initial suggestion.
+PersonServiceRelationshipVC and Person credentials use the existing `IssuedVc` anchor and VC
+verification paths; no relationship anchor type is added.
 
 ## 5. Service identity, role bindings and ServiceSigner
 
@@ -411,8 +455,9 @@ semantics are defined by the Centralized Chain Service Contract; chain-sdk signs
 `ConfirmationUnavailable`, `Timeout`); SD (`DisclosureHashMismatch`, `DisclosureDuplicate`,
 `DisclosureAmbiguous`, `DisclosureMissing`, `SdAlgUnsupported`); verification
 (`VerificationFailed(VerificationReason)`); attestation (`AttestationInvalid`); service identity
-(`ServiceIdentityNotFound`, `ServiceIdentityBindingInvalid`); Host identity (`HostIdentityNotFound`,
-`HostIdentityInvalid`, `HostIdentityConflict`, `HostIdentityAuthorityRejected`).
+(`ServiceIdentityNotFound`, `ServiceIdentityBindingInvalid`); Person Provider Registry
+(`PersonProviderNotFound`); Host identity (`HostIdentityNotFound`, `HostIdentityInvalid`,
+`HostIdentityConflict`, `HostIdentityAuthorityRejected`).
 
 Shared anchor verification errors map to `AttestationInvalid` for proof failures,
 `AnchorRevoked`/`AnchorExpired` for lifecycle, `AnchorPayloadMismatch` for hash mismatch,
@@ -444,7 +489,7 @@ missing top-level anchor id. A did-sdk `verified = false` result is exposed as
 - Conformance is covered by repository tests: Mock/Centralized consistency, role and capability
   gates, key namespaces and vault injection, Mock shared state, SD issuance/root-aware
   verification, credential-status verification, attested-evidence verification, service identity
-  and HostBinding, HostLicense v2, and did-sdk hash parity. Changes to public traits, data types,
-  errors, configuration keys/environment variables, canonical JSON, attested-evidence formats,
-  role/capability gates, HostLicense v2 profiles or trust-root policy must update this contract,
-  implementation and tests together.
+  and HostBinding, Person Provider Registry discovery/attestation, HostLicense v2, and did-sdk
+  hash parity. Changes to public traits, data types, errors, configuration keys/environment
+  variables, canonical JSON, attested-evidence formats, role/capability gates, HostLicense v2
+  profiles or trust-root policy must update this contract, implementation and tests together.

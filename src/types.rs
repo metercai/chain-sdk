@@ -46,6 +46,32 @@ pub struct AttestedService {
     pub proof: AnchorProof,
 }
 
+/// Signed Person Provider Registry evidence for one Provider record.
+///
+/// `provider_json` is the exact JSON string covered by `proof`; callers must
+/// verify it with [`crate::verify_attested_person_provider`] before using it.
+/// The registry contains Provider discovery metadata only, never Person data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestedPersonProvider {
+    /// Exact serialized [`crate::PersonProviderRecord`].
+    pub provider_json: String,
+    /// Nonce-bound chain-owner proof using domain `PersonProviderAttestation-v1`.
+    pub proof: AnchorProof,
+}
+
+/// Signed Person Provider Registry evidence for the active Provider list.
+///
+/// `providers_json` is the exact JSON array string covered by `proof`; callers
+/// must verify it with [`crate::verify_attested_person_provider_list`] before
+/// using it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestedPersonProviderList {
+    /// Exact serialized JSON array of [`crate::PersonProviderRecord`] values.
+    pub providers_json: String,
+    /// Nonce-bound chain-owner proof using domain `PersonProviderListAttestation-v1`.
+    pub proof: AnchorProof,
+}
+
 /// Current chain-owner evidence that a ServiceID↔HostID HostBinding is active.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceHostBindingEvidence {

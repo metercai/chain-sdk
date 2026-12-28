@@ -43,6 +43,7 @@ pub mod events;
 pub mod host_license;
 pub mod keys;
 pub mod mock;
+pub mod person_provider;
 pub mod request_auth;
 mod request_policy;
 pub mod sd;
@@ -56,7 +57,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 pub use attestation::{
-    ATTESTATION_MAX_CLOCK_SKEW_SECS, verify_attested_participant, verify_attested_service,
+    ATTESTATION_MAX_CLOCK_SKEW_SECS, verify_attested_participant, verify_attested_person_provider,
+    verify_attested_person_provider_list, verify_attested_service,
     verify_attested_service_host_binding,
 };
 pub use canonical::canonical_json;
@@ -89,6 +91,10 @@ pub use host_license::{
     complete_host_license_v2_grant,
 };
 pub use mock::{FailureRule, MockChainSdk, MockState, MockStateHandle};
+pub use person_provider::{
+    MAX_OPAQUE_PERSON_PROVIDER_ID_BYTES, PersonProviderRecord, PersonProviderState,
+    validate_person_provider_id,
+};
 pub use sd::{
     SdDisclosure, SdExpected, SdIssueRequest, SdIssuedCredential, SdPresentation,
     SdVerificationReport, SelectiveDisclosure,
@@ -104,9 +110,10 @@ pub use service_identity::{
 pub use types::{
     AnchorCreateOptions, AnchorProfileClass, AnchorProof, AnchorRecord, AnchorSubject,
     AnchorSummary, AnchorType, AssertionPurpose, AttestedAnchor, AttestedParticipant,
-    AttestedService, AttestedServiceHostBinding, BusinessType, ChainRole, DidDocument, DidRecord,
-    Ed25519PublicKey, Ed25519Signature, HealthStatus, HostIdentityAnchorRegistration,
-    ParticipantRecord, ServiceHostBindingEvidence, Sr25519Signature, VerificationMethod,
+    AttestedPersonProvider, AttestedPersonProviderList, AttestedService,
+    AttestedServiceHostBinding, BusinessType, ChainRole, DidDocument, DidRecord, Ed25519PublicKey,
+    Ed25519Signature, HealthStatus, HostIdentityAnchorRegistration, ParticipantRecord,
+    ServiceHostBindingEvidence, Sr25519Signature, VerificationMethod,
 };
 
 /// 三个后端共享的构造状态。
@@ -420,6 +427,174 @@ pub trait ChainSdk: SelectiveDisclosure + Send + Sync {
 
     /// 列出全部参与方记录。
     async fn list_participants(&self) -> Result<Vec<ParticipantRecord>, ChainSdkError>;
+
+    // ===== Person Provider Registry（两角色均可，只读发现 / 验证） =====
+
+    /// Discovery read of active, currently valid Person Provider records.
+    ///
+    /// Reads chain-owner's `GET /person-providers` list, which only contains
+    /// active Providers inside their validity window, and filters the result
+    /// with [`PersonProviderRecord::is_active_at`] at the local current time.
+    /// This read is unsigned: use [`ChainSdk::person_providers_with_roots`] for
+    /// a nonce-bound, root-verified read. Registry availability and the default
+    /// flag are discovery only and never encode Service trust policy. The
+    /// default implementation returns `Unsupported`; Centralized implements it.
+    async fn person_providers(&self) -> Result<Vec<PersonProviderRecord>, ChainSdkError> {
+        Err(ChainSdkError::Unsupported("person_providers".into()))
+    }
+
+    /// Discovery read of one Person Provider record by `provider_id` (any state).
+    ///
+    /// Suspended and revoked records are returned as-is. This read is unsigned:
+    /// use [`ChainSdk::person_provider_with_roots`] for verified evidence. The
+    /// default implementation returns `Unsupported`; Centralized implements it.
+    async fn person_provider(
+        &self,
+        _provider_id: &str,
+    ) -> Result<PersonProviderRecord, ChainSdkError> {
+        Err(ChainSdkError::Unsupported("person_provider".into()))
+    }
+
+    /// Discovery read of the current active default Provider, if any.
+    ///
+    /// The default flag is an App initial suggestion only: it is not a Service
+    /// trust policy and does not require an App to select that Provider. This
+    /// read is unsigned: use [`ChainSdk::default_person_provider_with_roots`]
+    /// for verified evidence. The default implementation returns `Unsupported`;
+    /// Centralized implements it.
+    async fn default_person_provider(&self) -> Result<Option<PersonProviderRecord>, ChainSdkError> {
+        Err(ChainSdkError::Unsupported("default_person_provider".into()))
+    }
+
+    /// Raw nonce-bound evidence for the active Person Provider list.
+    ///
+    /// Returns the `PersonProviderListAttestation-v1` proof over the exact
+    /// `providers_json` array without validating it. Callers must verify the
+    /// evidence, for example with [`verify_attested_person_provider_list`],
+    /// against a signer selected from their trusted AnchorProof roots; or use
+    /// [`ChainSdk::person_providers_with_roots`].
+    async fn person_providers_attested(
+        &self,
+        _nonce: &str,
+    ) -> Result<AttestedPersonProviderList, ChainSdkError> {
+        Err(ChainSdkError::Unsupported(
+            "person_providers_attested".into(),
+        ))
+    }
+
+    /// Raw nonce-bound evidence for one Person Provider record (any state).
+    ///
+    /// Returns the `PersonProviderAttestation-v1` proof over the exact
+    /// `provider_json` without validating it. Callers must verify the evidence,
+    /// for example with [`verify_attested_person_provider`], against a signer
+    /// selected from their trusted AnchorProof roots; or use
+    /// [`ChainSdk::person_provider_with_roots`].
+    async fn person_provider_attested(
+        &self,
+        _provider_id: &str,
+        _nonce: &str,
+    ) -> Result<AttestedPersonProvider, ChainSdkError> {
+        Err(ChainSdkError::Unsupported(
+            "person_provider_attested".into(),
+        ))
+    }
+
+    /// Raw nonce-bound evidence for the active default Provider, if any.
+    ///
+    /// Returns `Ok(None)` when no active default exists. Callers must verify the
+    /// evidence, for example with [`verify_attested_person_provider`], against a
+    /// signer selected from their trusted AnchorProof roots; or use
+    /// [`ChainSdk::default_person_provider_with_roots`].
+    async fn default_person_provider_attested(
+        &self,
+        _nonce: &str,
+    ) -> Result<Option<AttestedPersonProvider>, ChainSdkError> {
+        Err(ChainSdkError::Unsupported(
+            "default_person_provider_attested".into(),
+        ))
+    }
+
+    /// Verified active Person Provider list using a fresh nonce and trusted roots.
+    ///
+    /// Generates a fresh nonce, reads the attested list, requires its
+    /// `proof.signer` to be present in `anchor_proof_roots`, verifies the
+    /// `PersonProviderListAttestation-v1` proof and exact JSON with
+    /// [`verify_attested_person_provider_list`], and returns records that are
+    /// active at the local current time. Service trust policy stays with the
+    /// caller: filter with its own `accepted_provider_ids` and
+    /// `minimum_assurance`.
+    async fn person_providers_with_roots(
+        &self,
+        anchor_proof_roots: &did_sdk::AnchorProofRoots,
+    ) -> Result<Vec<PersonProviderRecord>, ChainSdkError> {
+        let nonce = crate::attestation::fresh_attestation_nonce()?;
+        let attested = self.person_providers_attested(&nonce).await?;
+        if !anchor_proof_roots.contains(&attested.proof.signer) {
+            return Err(ChainSdkError::AttestationInvalid(
+                "person provider list attestation signer is not a trusted Host root".into(),
+            ));
+        }
+        let providers =
+            verify_attested_person_provider_list(&attested, &nonce, &attested.proof.signer)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or_default();
+        Ok(providers
+            .into_iter()
+            .filter(|record| record.is_active_at(now))
+            .collect())
+    }
+
+    /// Verified Person Provider record (any state) using a fresh nonce and roots.
+    ///
+    /// Generates a fresh nonce, reads the attested record, requires its
+    /// `proof.signer` to be present in `anchor_proof_roots`, verifies the
+    /// `PersonProviderAttestation-v1` proof and exact JSON with
+    /// [`verify_attested_person_provider`], and checks that the record's
+    /// `provider_id` equals `provider_id`.
+    async fn person_provider_with_roots(
+        &self,
+        provider_id: &str,
+        anchor_proof_roots: &did_sdk::AnchorProofRoots,
+    ) -> Result<PersonProviderRecord, ChainSdkError> {
+        let nonce = crate::attestation::fresh_attestation_nonce()?;
+        let attested = self.person_provider_attested(provider_id, &nonce).await?;
+        if !anchor_proof_roots.contains(&attested.proof.signer) {
+            return Err(ChainSdkError::AttestationInvalid(
+                "person provider attestation signer is not a trusted Host root".into(),
+            ));
+        }
+        verify_attested_person_provider(
+            &attested,
+            Some(provider_id),
+            &nonce,
+            &attested.proof.signer,
+        )
+    }
+
+    /// Verified active default Provider using a fresh nonce and trusted roots.
+    ///
+    /// Generates a fresh nonce, reads the attested default, requires its
+    /// `proof.signer` to be present in `anchor_proof_roots`, and verifies the
+    /// `PersonProviderAttestation-v1` proof and exact JSON. Returns `Ok(None)`
+    /// when no active default exists. The default remains an App suggestion and
+    /// never overrides a caller's Service trust policy.
+    async fn default_person_provider_with_roots(
+        &self,
+        anchor_proof_roots: &did_sdk::AnchorProofRoots,
+    ) -> Result<Option<PersonProviderRecord>, ChainSdkError> {
+        let nonce = crate::attestation::fresh_attestation_nonce()?;
+        let Some(attested) = self.default_person_provider_attested(&nonce).await? else {
+            return Ok(None);
+        };
+        if !anchor_proof_roots.contains(&attested.proof.signer) {
+            return Err(ChainSdkError::AttestationInvalid(
+                "person provider default attestation signer is not a trusted Host root".into(),
+            ));
+        }
+        verify_attested_person_provider(&attested, None, &nonce, &attested.proof.signer).map(Some)
+    }
 
     // ===== DID（两角色均可） =====
 

@@ -2,13 +2,15 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use did_sdk::anchor::AnchorVerificationError;
 use did_sdk::keyvault_core::crypto::{decode_did_key_pubkey, ed25519};
 
 use crate::service_identity::ServiceIdentity;
 use crate::{
-    AttestedParticipant, AttestedService, AttestedServiceHostBinding, ChainSdkError,
-    ParticipantRecord, ServiceHostBindingEvidence,
+    AttestedParticipant, AttestedPersonProvider, AttestedPersonProviderList, AttestedService,
+    AttestedServiceHostBinding, ChainSdkError, ParticipantRecord, PersonProviderRecord,
+    ServiceHostBindingEvidence,
 };
 
 /// Maximum accepted clock difference for participant/service attestation
@@ -90,6 +92,62 @@ pub fn verify_attested_service(
         )));
     }
     Ok(identity)
+}
+
+/// Verify a Person Provider Registry record attestation and return the record.
+///
+/// Checks the `PersonProviderAttestation-v1` proof (version, nonce, signer,
+/// freshness and the Ed25519 signature over the exact `provider_json`), parses
+/// the record, and, when supplied, checks `record.provider_id` against
+/// `expected_provider_id`. The registry record is Provider discovery metadata
+/// only and never encodes Service trust policy.
+pub fn verify_attested_person_provider(
+    attested: &AttestedPersonProvider,
+    expected_provider_id: Option<&str>,
+    expected_nonce: &str,
+    trust_root: &str,
+) -> Result<PersonProviderRecord, ChainSdkError> {
+    verify_record_proof(
+        "PersonProviderAttestation-v1",
+        &attested.provider_json,
+        &attested.proof,
+        expected_nonce,
+        trust_root,
+    )?;
+    let record: PersonProviderRecord = serde_json::from_str(&attested.provider_json)
+        .map_err(|error| ChainSdkError::AttestationInvalid(format!("provider_json: {error}")))?;
+    if let Some(expected) = expected_provider_id
+        && record.provider_id != expected
+    {
+        return Err(ChainSdkError::AttestationInvalid(format!(
+            "person provider attestation id {} does not match requested {expected}",
+            record.provider_id
+        )));
+    }
+    Ok(record)
+}
+
+/// Verify the active Person Provider list attestation and return its records.
+///
+/// Checks the `PersonProviderListAttestation-v1` proof (version, nonce, signer,
+/// freshness and the Ed25519 signature over the exact `providers_json`) and
+/// parses the JSON array. Availability and Service trust policy are not inferred:
+/// callers use [`PersonProviderRecord::is_active_at`] and their own
+/// `accepted_provider_ids` / `minimum_assurance` policy.
+pub fn verify_attested_person_provider_list(
+    attested: &AttestedPersonProviderList,
+    expected_nonce: &str,
+    trust_root: &str,
+) -> Result<Vec<PersonProviderRecord>, ChainSdkError> {
+    verify_record_proof(
+        "PersonProviderListAttestation-v1",
+        &attested.providers_json,
+        &attested.proof,
+        expected_nonce,
+        trust_root,
+    )?;
+    serde_json::from_str(&attested.providers_json)
+        .map_err(|error| ChainSdkError::AttestationInvalid(format!("providers_json: {error}")))
 }
 
 /// Verify nonce-bound chain-owner Service HostBinding evidence and compare it to the caller's
@@ -184,6 +242,15 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default()
+}
+
+/// Generate a fresh URL-safe attestation nonce (32 random bytes, base64url).
+pub(crate) fn fresh_attestation_nonce() -> Result<String, ChainSdkError> {
+    let mut nonce_bytes = [0u8; 32];
+    getrandom::fill(&mut nonce_bytes).map_err(|error| {
+        ChainSdkError::ChainUnavailable(format!("verification nonce entropy: {error}"))
+    })?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce_bytes))
 }
 
 pub(crate) fn map_anchor_verification_error(error: AnchorVerificationError) -> ChainSdkError {

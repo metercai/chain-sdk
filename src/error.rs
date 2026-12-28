@@ -98,6 +98,9 @@ pub enum ChainSdkError {
     /// Service identity credential 无效。
     #[error("Service identity binding invalid: {0}")]
     ServiceIdentityBindingInvalid(String),
+    /// Person Provider Registry record not found.
+    #[error("Person provider not found: {0}")]
+    PersonProviderNotFound(String),
     /// Host identity record not found.
     #[error("Host identity not found: {0}")]
     HostIdentityNotFound(String),

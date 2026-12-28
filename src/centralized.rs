@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use async_lock::RwLock;
 use async_trait::async_trait;
-use base64::Engine as _;
 use futures::{SinkExt, StreamExt};
 use reqwest::{Client, StatusCode, Url};
 use serde::de::DeserializeOwned;
@@ -20,10 +19,11 @@ use crate::events::SubscriptionTable;
 use crate::role_gate::RoleGate;
 use crate::{
     AnchorCreateOptions, AnchorRecord, AnchorSummary, AnchorType, AssertionPurpose, AttestedAnchor,
-    AttestedHostIdentityStatus, AttestedParticipant, AttestedService, ChainSdk, ChainSdkError,
-    DidDocument, DidRecord, Ed25519PublicKey, Ed25519Signature, EventData, HealthStatus,
-    HostBindingClaims, HostExecutionProof, HostIdentityAnchor, HostIdentityAnchorRegistration,
-    HostRef, ParticipantRecord, PrincipalHostBinding, SdkCore, SdkRole, Unsubscribe,
+    AttestedHostIdentityStatus, AttestedParticipant, AttestedPersonProvider,
+    AttestedPersonProviderList, AttestedService, ChainSdk, ChainSdkError, DidDocument, DidRecord,
+    Ed25519PublicKey, Ed25519Signature, EventData, HealthStatus, HostBindingClaims,
+    HostExecutionProof, HostIdentityAnchor, HostIdentityAnchorRegistration, HostRef,
+    ParticipantRecord, PersonProviderRecord, PrincipalHostBinding, SdkCore, SdkRole, Unsubscribe,
 };
 
 const MAX_ANCHOR_CACHE_ENTRIES: usize = 1024;
@@ -113,11 +113,7 @@ impl CentralizedChainSdk {
     }
 
     fn fresh_attestation_nonce() -> Result<String, ChainSdkError> {
-        let mut nonce_bytes = [0u8; 32];
-        getrandom::fill(&mut nonce_bytes).map_err(|error| {
-            ChainSdkError::ChainUnavailable(format!("verification nonce entropy: {error}"))
-        })?;
-        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce_bytes))
+        crate::attestation::fresh_attestation_nonce()
     }
 
     async fn send(&self, url: Url, op: &str) -> Result<reqwest::Response, ChainSdkError> {
@@ -390,6 +386,7 @@ fn map_server_code(error: &ServerError, context: ErrorContext<'_>) -> Option<Cha
         }
         "SERVICE_NOT_FOUND" => Some(ChainSdkError::ServiceIdentityNotFound(message)),
         "SERVICE_NOT_ACTIVE" => Some(ChainSdkError::InvalidArgument(message)),
+        "PERSON_PROVIDER_NOT_FOUND" => Some(ChainSdkError::PersonProviderNotFound(message)),
         "HOST_BINDING_AUTHORITY_DISABLED"
         | "SERVICE_HOST_BINDING_AUTHORITY_DISABLED"
         | "HOST_AUTHORITY_UNAVAILABLE" => Some(ChainSdkError::ChainUnavailable(message)),
@@ -751,6 +748,74 @@ impl ChainSdk for CentralizedChainSdk {
     async fn list_participants(&self) -> Result<Vec<ParticipantRecord>, ChainSdkError> {
         let url = self.url(&["participants"])?;
         self.fetch_required::<Vec<ParticipantRecord>>(url, "list_participants")
+            .await
+    }
+
+    async fn person_providers(&self) -> Result<Vec<PersonProviderRecord>, ChainSdkError> {
+        let url = self.url(&["person-providers"])?;
+        let providers = self
+            .fetch_required::<Vec<PersonProviderRecord>>(url, "list_person_providers")
+            .await?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        Ok(providers
+            .into_iter()
+            .filter(|record| record.is_active_at(now))
+            .collect())
+    }
+
+    async fn person_provider(
+        &self,
+        provider_id: &str,
+    ) -> Result<PersonProviderRecord, ChainSdkError> {
+        crate::validate_person_provider_id(provider_id)?;
+        let url = self.url(&["person-providers", provider_id])?;
+        self.fetch_optional::<PersonProviderRecord>(url, "get_person_provider")
+            .await?
+            .ok_or_else(|| ChainSdkError::PersonProviderNotFound(provider_id.to_string()))
+    }
+
+    async fn default_person_provider(&self) -> Result<Option<PersonProviderRecord>, ChainSdkError> {
+        let url = self.url(&["person-providers", "default"])?;
+        self.fetch_optional::<PersonProviderRecord>(url, "get_default_person_provider")
+            .await
+    }
+
+    async fn person_providers_attested(
+        &self,
+        nonce: &str,
+    ) -> Result<AttestedPersonProviderList, ChainSdkError> {
+        Self::validate_attestation_nonce(nonce)?;
+        let mut url = self.url(&["person-providers", "attested"])?;
+        url.query_pairs_mut().append_pair("nonce", nonce);
+        self.fetch_required::<AttestedPersonProviderList>(url, "person_providers_attested")
+            .await
+    }
+
+    async fn person_provider_attested(
+        &self,
+        provider_id: &str,
+        nonce: &str,
+    ) -> Result<AttestedPersonProvider, ChainSdkError> {
+        Self::validate_attestation_nonce(nonce)?;
+        crate::validate_person_provider_id(provider_id)?;
+        let mut url = self.url(&["person-providers", provider_id, "attested"])?;
+        url.query_pairs_mut().append_pair("nonce", nonce);
+        self.fetch_optional::<AttestedPersonProvider>(url, "person_provider_attested")
+            .await?
+            .ok_or_else(|| ChainSdkError::PersonProviderNotFound(provider_id.to_string()))
+    }
+
+    async fn default_person_provider_attested(
+        &self,
+        nonce: &str,
+    ) -> Result<Option<AttestedPersonProvider>, ChainSdkError> {
+        Self::validate_attestation_nonce(nonce)?;
+        let mut url = self.url(&["person-providers", "default", "attested"])?;
+        url.query_pairs_mut().append_pair("nonce", nonce);
+        self.fetch_optional::<AttestedPersonProvider>(url, "default_person_provider_attested")
             .await
     }
 

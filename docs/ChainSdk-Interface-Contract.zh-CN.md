@@ -5,7 +5,7 @@
 | 项目 | 值 |
 |---|---|
 | 包 | `chain-sdk` `0.8.0`（单一基础：`did-sdk` `0.8.0`，随 `did_sdk::keyvault_core` 重新导出） |
-| 文档日期 | 2026-12-26 |
+| 文档日期 | 2026-12-28 |
 | 状态 | 规范性 |
 | 后端 | `Mock`、`Centralized`；`Chain` 后端未实现 |
 
@@ -23,7 +23,9 @@
 `chain-sdk` 是构建在单一 did-sdk 基础库之上的服务端 Rust 库。它重新导出 `did_sdk` 和
 `did_sdk::keyvault_core`，并提供 `ChainSdk` trait、anchor/participant/DID 的访问与写入、
 断言签名、事件、`did:web` 解析、ServiceID 校验与 `ServiceSigner`、带链上 anchor 的 SD
-签发/验证，以及 HostLicense v2。service registry 管理与链治理不属于本 crate。
+签发/验证，以及 HostLicense v2。v0.9 增加 chain-owner Person Provider Registry 的发现与
+attested 证据读取（只有 Provider 元数据，不含 Person 数据）。service registry 管理与链治理
+不属于本 crate。
 
 - **Host 身份。** HostID = HostDID = Host 的 Ed25519 `did:key`。Host 有一个自签名的
   `HostKeyBinding`（`host.key-binding/v2`）；不存在独立的 Host DID、generation 或轮换链。
@@ -66,8 +68,8 @@ Centralized 的无 roots `verify_sd_presentation` 总是先以 `ConfigError` 失
 
 | 后端 | 行为 |
 |---|---|
-| `Mock` | 完全进程内的受信任测试/诊断权威。原始 anchor/participant attestation 与 Host identity-status 读取为 `Unsupported`；HostBinding register/offer/issue 与 `ServiceIdentityRegistry` 不受支持。Mock SD 验证使用受信任的进程内状态，且 `verify_sd_presentation_with_roots` 会忽略传入的 roots 并委派给该路径。 |
-| `Centralized` | 通过配置的 HTTPS 链服务及其 WebSocket 流进行读取、写入与事件。接收到的 anchor/participant/service 证据在针对 roots 验证之前都是原始证据。 |
+| `Mock` | 完全进程内的受信任测试/诊断权威。原始 anchor/participant attestation、Host identity-status 读取与全部 Person Provider Registry 读取为 `Unsupported`；HostBinding register/offer/issue 与 `ServiceIdentityRegistry` 不受支持。Mock SD 验证使用受信任的进程内状态，且 `verify_sd_presentation_with_roots` 会忽略传入的 roots 并委派给该路径。 |
+| `Centralized` | 通过配置的 HTTPS 链服务及其 WebSocket 流进行读取、写入与事件。接收到的 anchor/participant/service/person-provider 证据在针对 roots 验证之前都是原始证据。 |
 | `Chain` | 未实现；不存在链节点/subxt 依赖。 |
 
 写入方法（`create_anchor`、`create_anchor_with_options`、`revoke_anchor`、`renew_anchor`、
@@ -87,7 +89,8 @@ Centralized 的无 roots `verify_sd_presentation` 总是先以 `ConfigError` 失
   `health_check` 报告后端；传输失败以 `HealthStatus { healthy: false, .. }` 返回。
 - **发现读取（永不是授权输入）。** `get_participant`、`get_participant_by_did`、
   `list_participants`、`get_anchor`、`get_anchor_fresh`、`list_anchors`、
-  `list_anchors_by_subject`、`resolve_did` 与 `ServiceIdentityRegistry::service_identity`。
+  `list_anchors_by_subject`、`resolve_did`、`ServiceIdentityRegistry::service_identity` 与
+  `person_providers`、`person_provider`、`default_person_provider`。
   `get_anchor` 在 Centralized 可缓存（`cache_ttl_secs`）；`get_anchor_fresh` 绕过该缓存。
   `list_anchors_by_subject` 要求非空 subject，并返回公开的、按 subject 限定的
   `AnchorSummary`；不带范围的 `list_anchors` 已弃用，因为 chain-owner 拒绝它。
@@ -143,7 +146,8 @@ service-binding 与 credential-status 策略检查。原始响应在这些检查
 ### 4.3 Attested participant、service 与 Service HostBinding 证据
 
 Chain-owner 在彼此独立的域中对精确 JSON 签名：`ParticipantAttestation-v1`、
-`ServiceAttestation-v1` 与 `ServiceHostBindingAttestation-v1`，每个形如
+`ServiceAttestation-v1`、`ServiceHostBindingAttestation-v1`、`PersonProviderAttestation-v1`
+与 `PersonProviderListAttestation-v1`，每个形如
 `{domain}\n{nonce}\n{attested_at}\n{record_json}`。Centralized 的原始读取为
 `get_participant_attested(participant_id, nonce)`、
 `get_participant_by_did_attested(did, nonce)`，以及（通过 `ServiceIdentityRegistry`）
@@ -181,6 +185,44 @@ roots，或 `ServiceSigner::sign` / `verify_delegation`），以及无 roots 的
 nonce，但只解析返回记录。无 roots 的 `verify_sd_presentation` 仅用于 Mock 或被 Centralized
 拒绝；无 roots 的 `check_credential_status` 是原始旧版（§7.3）。基于信任根的 SD 验证从不
 调用这些 helper。无签名的发现读取同样不得用于 issuer、service、VC 验收或任何其他授权决策。
+
+### 4.5 Person Provider Registry 证据
+
+`PersonProviderRecord` 是 chain-owner 的 Provider 发现记录，包含 `provider_id`、`display_name`、
+`service_id`、`verification_method`、`assurance`（列表）、`auth_endpoint`、可选
+`auth_metadata`、`state`（`active`、`suspended`、`revoked`）、`is_default`（线上字段
+`default`）、`revision`、`valid_from`、`valid_until`（null 表示无到期）、`created_at` 与
+`updated_at`。它只携带 Provider 元数据：不含 PersonID、地址、PersonIdentityCredential 或
+Person profile。`is_active_at(now)` 仅在 `state == Active` 且有效性窗口包含 `now` 时为真
+（边界含等号；`None` 表示无到期）。
+
+`ChainSdk` 的发现读取为 `person_providers()`（`GET /person-providers`，并在本地按
+`is_active_at` 再次过滤）、`person_provider(provider_id)`（任意状态；缺失 →
+`PersonProviderNotFound`）与 `default_person_provider()`（无 active default 时 `Ok(None)`）。
+它们是无签名发现读取，永不是授权输入。`provider_id` 形状校验为
+`validate_person_provider_id`：规范裸 did:web ServiceID，或 1–128 个 ASCII 字母/数字
+（中间可有 `.`、`_`、`-`）；`default` 与 `attested` 保留。
+
+原始 attested 读取返回未验证证据：`person_providers_attested(nonce)` →
+`AttestedPersonProviderList { providers_json, proof }`、`person_provider_attested(provider_id,
+nonce)` → `AttestedPersonProvider { provider_json, proof }`，以及
+`default_person_provider_attested(nonce)` → `Option<AttestedPersonProvider>`（无 active default
+为 `Ok(None)`）。域为 `PersonProviderListAttestation-v1` 与
+`PersonProviderAttestation-v1`，签名输入为 `{domain}\n{nonce}\n{attested_at}\n{json}`。
+
+`verify_attested_person_provider(attested, expected_provider_id: Option<&str>, expected_nonce,
+trust_root)` 与 `verify_attested_person_provider_list(attested, expected_nonce, trust_root)`
+使用与 §4.3 相同的证明检查（version 1、nonce、signer、±300 秒新鲜度、针对精确 JSON 的
+Ed25519），并解析记录/列表；记录 helper 在提供预期 `provider_id` 时还会比对。
+`person_providers_with_roots(anchor_proof_roots)`、`person_provider_with_roots(provider_id,
+anchor_proof_roots)` 与 `default_person_provider_with_roots(anchor_proof_roots)` 生成 fresh
+nonce、要求 `proof.signer` 位于调用方提供的 roots 中，并通过上述 helper 验证。列表变体只返回
+本地验证时 active 的记录；`person_provider_with_roots` 返回任意生命周期状态。
+
+Registry 仅用于发现/验证，绝不提供或暗示 Service 信任：`accepted_provider_ids` 与
+`minimum_assurance` 仍是 Service 自己的策略（例如 did-sdk `PersonProviderPolicy`），default
+标志只是 App 的初始建议。PersonServiceRelationshipVC 与 Person 凭证沿用既有的 `IssuedVc`
+anchor 与 VC 验证路径；不新增关系 anchor 类型。
 
 ## 5. Service 身份、role binding 与 ServiceSigner
 
@@ -397,8 +439,9 @@ non-global host，响应体限制为 1 MiB，检查文档 id，对传输层 fetc
 SD（`DisclosureHashMismatch`、`DisclosureDuplicate`、`DisclosureAmbiguous`、
 `DisclosureMissing`、`SdAlgUnsupported`）；verification
 （`VerificationFailed(VerificationReason)`）；attestation（`AttestationInvalid`）；service
-identity（`ServiceIdentityNotFound`、`ServiceIdentityBindingInvalid`）；Host identity
-（`HostIdentityNotFound`、`HostIdentityInvalid`、`HostIdentityConflict`、
+identity（`ServiceIdentityNotFound`、`ServiceIdentityBindingInvalid`）；Person Provider Registry
+（`PersonProviderNotFound`）；Host identity（`HostIdentityNotFound`、`HostIdentityInvalid`、
+`HostIdentityConflict`、
 `HostIdentityAuthorityRejected`）。
 
 共享 anchor 验证错误映射如下：proof 失败 → `AttestationInvalid`，生命周期 →
@@ -428,7 +471,7 @@ did-sdk 的 `verified = false` 结果暴露为 `VerificationFailed(reason)`（�
   的披露设计约束（固定的 `_sd` hash、不可撤销披露、无 BBS+）。
 - 符合性由仓库测试覆盖：Mock/Centralized 一致性、role 与 capability 门禁、key namespace
   与 vault 注入、Mock 共享状态、SD 签发/基于信任根的验证、credential-status 验证、
-  attested 证据验证、service 身份与 HostBinding、HostLicense v2，以及 did-sdk hash 对齐。
-  对公共 trait、data types、错误、配置键/环境变量、canonical JSON、attested 证据格式、
-  role/capability 门禁、HostLicense v2 profile 或 trust-root 策略的修改，必须同步更新本
-  契约、实现与测试。
+  attested 证据验证、service 身份与 HostBinding、Person Provider Registry 发现/attestation、
+  HostLicense v2，以及 did-sdk hash 对齐。对公共 trait、data types、错误、配置键/环境变量、
+  canonical JSON、attested 证据格式、role/capability 门禁、HostLicense v2 profile 或
+  trust-root 策略的修改，必须同步更新本契约、实现与测试。
