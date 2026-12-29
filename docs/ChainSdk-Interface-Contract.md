@@ -20,6 +20,7 @@ key storage and verification mechanics this contract consumes.
 - [DidSdk Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) — DID/VC/SD primitives, the Host runtime and signed `host-trust-roots` document, AnchorProof and Host evidence types and their verification rules.
 - [ChainOwnerSdk Interface Contract](https://github.com/metercai/chain-owner/blob/main/docs/ChainOwnerSdk-Interface-Contract.md) — governance and service-registry administration.
 - [Centralized Chain Service Contract](https://github.com/metercai/chain-owner/blob/main/docs/CentralizedChain-Service-Contract.md) — the HTTP/WS service, wire protocol and error codes used by `Centralized`.
+- [Identity Backup and Host Migration Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.md) — Person encrypted backup and new-Host migration (normative draft, not implemented).
 
 ## 1. Position and trust model
 
@@ -296,7 +297,7 @@ credentials and signer/root failures fail closed.
 
 ## 6. HostLicense v2
 
-`chain_sdk::host_license` defines a ServiceID-issued Provider Credential: profile
+`chain_sdk::host_license` defines a ServiceID-issued `ProviderVc` (non-W3C/native Provider VC): profile
 `credential.host-license/v2` (`HOST_LICENSE_V2_PROFILE`), grant profile
 `credential.host-license-grant/v2` (`HOST_LICENSE_V2_GRANT_PROFILE`), issuer scope
 `HOST_LICENSE_V2_SCOPE = "mail"`, and Host execution-proof purpose

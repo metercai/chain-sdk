@@ -17,6 +17,7 @@
 - [DidSdk 接口契约（简体中文）](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.zh-CN.md) — DID/VC/SD 原语、Host 运行时与已签名的 `host-trust-roots` 文档、AnchorProof 与 Host 证据类型及其验证规则。
 - [ChainOwnerSdk 接口契约（简体中文）](https://github.com/metercai/chain-owner/blob/main/docs/ChainOwnerSdk-Interface-Contract.zh-CN.md) — 治理与 service registry 管理。
 - [Centralized Chain Service 契约（简体中文）](https://github.com/metercai/chain-owner/blob/main/docs/CentralizedChain-Service-Contract.zh-CN.md) — `Centralized` 使用的 HTTP/WS 服务、线协议与错误码。
+- [身份备份与 Host 迁移契约](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md) — Person 加密备份与新 Host 迁移（规范性草案，尚未实现）。
 
 ## 1. 定位与信任模型
 
@@ -283,7 +284,7 @@ authority、epoch 与 validity。不匹配返回 `valid = false` 并带 reason�
 
 ## 6. HostLicense v2
 
-`chain_sdk::host_license` 定义由 ServiceID 签发的 Provider Credential：profile 为
+`chain_sdk::host_license` 定义由 ServiceID 签发的 `ProviderVc`（非 W3C/native Provider VC）：profile 为
 `credential.host-license/v2`（`HOST_LICENSE_V2_PROFILE`），grant profile 为
 `credential.host-license-grant/v2`（`HOST_LICENSE_V2_GRANT_PROFILE`），issuer scope 为
 `HOST_LICENSE_V2_SCOPE = "mail"`，Host execution-proof purpose 为
