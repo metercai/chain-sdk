@@ -43,6 +43,7 @@ pub mod events;
 pub mod host_license;
 pub mod keys;
 pub mod mock;
+pub mod person_control;
 pub mod person_provider;
 pub mod request_auth;
 mod request_policy;
