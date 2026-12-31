@@ -24,11 +24,11 @@ use crate::ChainSdkError;
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 const MAX_ERROR_BODY_CHARS: usize = 512;
 
-/// chain-owner HTTP client bound to one pinned chain-owner attestation trust root.
+/// chain-owner HTTP client bound to a pinned set of chain-owner attestation trust roots.
 #[derive(Clone)]
 pub struct PersonControlClient {
     endpoint: String,
-    trust_root: String,
+    trust_roots: Vec<String>,
     http: reqwest::Client,
 }
 
@@ -41,12 +41,39 @@ impl PersonControlClient {
         endpoint: impl Into<String>,
         trust_root: impl Into<String>,
     ) -> Result<Self, ChainSdkError> {
-        let trust_root = trust_root.into();
-        decode_did_key_pubkey(&trust_root).map_err(|_| {
-            ChainSdkError::ConfigError(
-                "Person control trust root must be an Ed25519 did:key".into(),
-            )
-        })?;
+        Self::with_trust_roots(endpoint, [trust_root])
+    }
+
+    /// Build a client for one chain-owner endpoint with a pinned set of trust roots.
+    ///
+    /// The set comes from trusted configuration/distribution. It is never read from a
+    /// response, QR code or request body. Each response is accepted only when its proof signer
+    /// is one of these roots and verifies under that root.
+    pub fn with_trust_roots<I, S>(
+        endpoint: impl Into<String>,
+        trust_roots: I,
+    ) -> Result<Self, ChainSdkError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut pinned = Vec::new();
+        for trust_root in trust_roots {
+            let trust_root = trust_root.into();
+            decode_did_key_pubkey(&trust_root).map_err(|_| {
+                ChainSdkError::ConfigError(
+                    "Person control trust root must be an Ed25519 did:key".into(),
+                )
+            })?;
+            if !pinned.contains(&trust_root) {
+                pinned.push(trust_root);
+            }
+        }
+        if pinned.is_empty() {
+            return Err(ChainSdkError::ConfigError(
+                "Person control requires at least one pinned trust root".into(),
+            ));
+        }
         let endpoint = endpoint.into();
         let url = Url::parse(endpoint.trim_end_matches('/')).map_err(|error| {
             ChainSdkError::ConfigError(format!("invalid Person control endpoint: {error}"))
@@ -72,15 +99,27 @@ impl PersonControlClient {
             })?;
         Ok(Self {
             endpoint: endpoint.trim_end_matches('/').to_string(),
-            trust_root,
+            trust_roots: pinned,
             http,
         })
     }
 
-    /// Pinned chain-owner attestation trust root.
+    /// Pinned chain-owner attestation trust roots.
     #[must_use]
-    pub fn trust_root(&self) -> &str {
-        &self.trust_root
+    pub fn trusted_roots(&self) -> &[String] {
+        &self.trust_roots
+    }
+
+    fn require_trusted_signer(&self, signer: &str) -> Result<&str, ChainSdkError> {
+        self.trust_roots
+            .iter()
+            .find(|root| root.as_str() == signer)
+            .map(String::as_str)
+            .ok_or_else(|| {
+                ChainSdkError::AttestationInvalid(
+                    "attestation signer is not one of the pinned trust roots".into(),
+                )
+            })
     }
 
     fn url(&self, path_segments: &[&str]) -> Result<Url, ChainSdkError> {
@@ -146,14 +185,9 @@ impl PersonControlClient {
         let url = self.state_url(person_id, nonce)?;
         let attested: AttestedPersonControlState =
             self.get_json(url, "person control state").await?;
-        verify_attested_person_control_state(
-            &attested,
-            &self.trust_root,
-            person_id,
-            nonce,
-            now_unix(),
-        )
-        .map_err(person_control_error)
+        let trust_root = self.require_trusted_signer(&attested.proof.signer)?;
+        verify_attested_person_control_state(&attested, trust_root, person_id, nonce, now_unix())
+            .map_err(person_control_error)
     }
 
     /// Submit an initial epoch-1 registration and verify the returned state.
@@ -172,9 +206,10 @@ impl PersonControlClient {
                 "register person control state",
             )
             .await?;
+        let trust_root = self.require_trusted_signer(&attested.proof.signer)?;
         let state = verify_attested_person_control_state(
             &attested,
-            &self.trust_root,
+            trust_root,
             &registration.body.person_id,
             nonce,
             now_unix(),
@@ -206,7 +241,8 @@ impl PersonControlClient {
         let attested: AttestedRecoveryTransitionReceipt = self
             .send_json(Method::POST, url, transition, "recovery transition")
             .await?;
-        let receipt = verify_attested_recovery_transition_receipt(&attested, &self.trust_root)
+        let trust_root = self.require_trusted_signer(&attested.proof.signer)?;
+        let receipt = verify_attested_recovery_transition_receipt(&attested, trust_root)
             .map_err(person_control_error)?;
         let transition_digest = transition
             .transition_digest()
@@ -235,9 +271,10 @@ impl PersonControlClient {
         let attested: AttestedPersonControlState = self
             .send_json(Method::PUT, url, anchor, "backup head anchor")
             .await?;
+        let trust_root = self.require_trusted_signer(&attested.proof.signer)?;
         let state = verify_attested_person_control_state(
             &attested,
-            &self.trust_root,
+            trust_root,
             &anchor.body.person_id,
             &anchor.body.nonce,
             now_unix(),
@@ -268,9 +305,10 @@ impl PersonControlClient {
         let attested: AttestedHostCurrentCredential = self
             .send_json(Method::POST, url, request, "host current credential")
             .await?;
+        let trust_root = self.require_trusted_signer(&attested.proof.signer)?;
         let credential = verify_attested_host_current_credential(
             &attested,
-            &self.trust_root,
+            trust_root,
             &request.body.person_id,
             now_unix(),
         )
@@ -296,13 +334,9 @@ impl PersonControlClient {
         let attested: AttestedHostOperationVerification = self
             .send_json(Method::POST, url, operation, "host operation verification")
             .await?;
-        verify_attested_host_operation_verification(
-            &attested,
-            &self.trust_root,
-            operation,
-            now_unix(),
-        )
-        .map_err(person_control_error)
+        let trust_root = self.require_trusted_signer(&attested.proof.signer)?;
+        verify_attested_host_operation_verification(&attested, trust_root, operation, now_unix())
+            .map_err(person_control_error)
     }
 }
 
@@ -467,6 +501,46 @@ mod tests {
         ));
         assert!(matches!(
             PersonControlClient::new(server.uri(), "did:web:not-a-did-key"),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn client_accepts_any_pinned_trust_root_but_not_an_unpinned_signer() {
+        let server = MockServer::start().await;
+        let state = state();
+        let nonce = "00112233445566778899aabbccddee43";
+        let body = attested_state_json(&state, nonce);
+        Mock::given(method("GET"))
+            .and(path(format!("/person-control-states/{PERSON_ID}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let other_root = host_id_from_key_seed(&[0x77; 32]);
+        let client = PersonControlClient::with_trust_roots(
+            server.uri(),
+            [other_root.clone(), root_did(), other_root],
+        )
+        .unwrap();
+        assert_eq!(client.trusted_roots().len(), 2);
+        assert_eq!(
+            client
+                .get_person_control_state(PERSON_ID, nonce)
+                .await
+                .unwrap(),
+            state
+        );
+        let unpinned = PersonControlClient::with_trust_roots(
+            server.uri(),
+            [host_id_from_key_seed(&[0x77; 32])],
+        )
+        .unwrap();
+        assert!(matches!(
+            unpinned.get_person_control_state(PERSON_ID, nonce).await,
+            Err(ChainSdkError::AttestationInvalid(_))
+        ));
+        assert!(matches!(
+            PersonControlClient::with_trust_roots(server.uri(), std::iter::empty::<String>()),
             Err(ChainSdkError::ConfigError(_))
         ));
     }
