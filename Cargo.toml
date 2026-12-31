@@ -36,7 +36,7 @@ repository = "https://github.com/metercai/chain-sdk"
 # did_sdk::keyvault_core, never as a separate dependency.
 # Temporary development/CI pin for the unreleased host-centric API; release builds pin the
 # release tag instead.
-did-sdk = { git = "https://github.com/metercai/did-sdk", branch = "main" }
+did-sdk = { git = "https://github.com/metercai/did-sdk", branch = "aimail-phase1" }
 
 async-trait = "0.1.91"
 async-lock = "3"
