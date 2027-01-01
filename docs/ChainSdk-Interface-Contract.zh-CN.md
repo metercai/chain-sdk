@@ -116,6 +116,10 @@ Centralized 的无 roots `verify_sd_presentation` 总是先以 `ConfigError` 失
 - **事件与断言。** `subscribe_event` 是同步的，`"*"` 订阅所有事件，`Unsubscribe` 是
   `FnOnce`；panic 的回调会被捕获。`AssertionPurpose` 是提示性的，不属于签名字节；调用方
   自行在 payload 中加入域分隔。`sign_participant_assertion` 使用已配置的 participant 密钥。
+- **Person 控制传输。** `person_control::PersonControlClient` 使用 pinned chain-owner 信任根
+  提交已签名的 Person 对象：初始登记、恢复转换、backup-head 锚定、当前 Host 凭证与
+  host-operation 请求，以及 `delete_person(&PersonDeletion)`。每个响应在返回前都按 pinned
+  roots 验证；客户端从不签名、派生密钥、重定向或回退到其他 URL。
 
 所有记录以 snake_case 名称序列化；enum 的线上字面量就是 Rust variant 名称，标准 JSON 名称
 （如 `assertionMethod`）除外。确切的公共字段就是 Rust API；本契约命名的字段承载规范语义。
@@ -224,6 +228,29 @@ Registry 仅用于发现/验证，绝不提供或暗示 Service 信任：`accept
 `minimum_assurance` 仍是 Service 自己的策略（例如 did-sdk `PersonProviderPolicy`），default
 标志只是 App 的初始建议。PersonServiceRelationshipVC 与 Person 凭证沿用既有的 `IssuedVc`
 anchor 与 VC 验证路径；不新增关系 anchor 类型。
+
+### 4.6 Person 控制传输证据
+
+`PersonControlClient::new(endpoint, trust_root)` 与 `with_trust_roots` 在构造时固定 Ed25519
+chain-owner roots。HTTP 客户端禁用重定向，只接受不带 credentials、query 或 fragment 的
+http(s) endpoint。每个方法都要求 attested proof signer 属于这些 roots，并调用对应的 did-sdk
+验证 helper：
+
+- `get_person_control_state`、`register_person_control_state` 与 `anchor_backup_head` 返回经
+  验证的 `PersonControlState`，检查 proof nonce、Person/登记绑定与新鲜度。已有 Person 的登记
+  重放成功；Host 被另一个 Person 占用时，chain-owner 返回 409
+  `PERSON_CONTROL_HOST_OCCUPIED`，客户端映射为 `InvalidArgument`。
+- `submit_recovery_transition` 返回绑定 transition digest 与前一 state 的已验证
+  `RecoveryTransitionReceipt`。最后一次已接受转换的精确重放在旧 Host 已被复用后仍幂等。
+- `delete_person(&PersonDeletion)` 请求
+  `POST /person-control-states/{person_id}/deletions?nonce={body.nonce}`，返回已验证的
+  `PersonDeletionReceipt`。它要求 attested proof signer 属于 pinned roots、proof nonce 等于
+  已签名删除的 nonce，且回执的 `person_id`、`previous_epoch`、`previous_state_digest` 与
+  `deletion_digest` 精确匹配。回执持久保存，验证不施加读取新鲜度窗口。回执的 `host_id` 不在
+  已签名删除 body 内，因此需要固定释放 Host 的调用方必须与上次验证的 state 比对。
+- 删除的精确重放幂等并返回存储回执；该 Person 的不同删除冲突（409，映射为
+  `InvalidArgument`）。tombstoned Person 的读取、恢复、凭证、操作或 head 请求返回 410 Gone
+  （HTTP 客户端的通用客户端错误映射将其归为 `InvalidArgument`）。
 
 ## 5. Service 身份、role binding 与 ServiceSigner
 

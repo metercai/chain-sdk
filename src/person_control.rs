@@ -9,11 +9,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use did_sdk::keyvault_core::crypto::decode_did_key_pubkey;
 use did_sdk::person_control::{
     AttestedHostCurrentCredential, AttestedHostOperationVerification, AttestedPersonControlState,
-    AttestedRecoveryTransitionReceipt, BackupHeadAnchor, HostCurrentCredential,
-    HostCurrentCredentialRequest, HostOperation, HostOperationVerification, InitialRegistration,
-    PersonControlState, RecoveryTransition, RecoveryTransitionReceipt,
-    verify_attested_host_current_credential, verify_attested_host_operation_verification,
-    verify_attested_person_control_state, verify_attested_recovery_transition_receipt,
+    AttestedPersonDeletionReceipt, AttestedRecoveryTransitionReceipt, BackupHeadAnchor,
+    HostCurrentCredential, HostCurrentCredentialRequest, HostOperation, HostOperationVerification,
+    InitialRegistration, PersonControlState, PersonDeletion, PersonDeletionReceipt,
+    RecoveryTransition, RecoveryTransitionReceipt, verify_attested_host_current_credential,
+    verify_attested_host_operation_verification, verify_attested_person_control_state,
+    verify_attested_person_deletion_receipt, verify_attested_recovery_transition_receipt,
 };
 use reqwest::{Method, Url};
 use serde::Serialize;
@@ -262,6 +263,52 @@ impl PersonControlClient {
         Ok(receipt)
     }
 
+    /// Permanently delete a Person and free its current Host.
+    ///
+    /// Sends the already-signed `PersonDeletion` to
+    /// `POST /person-control-states/{person_id}/deletions?nonce={body.nonce}` and verifies the
+    /// returned receipt against the pinned chain-owner trust roots. The receipt must name the
+    /// exact Person, previous epoch, previous state digest and deletion digest. Redirects are
+    /// disabled at client construction and there is no plaintext or alternative-endpoint fallback.
+    ///
+    /// The receipt's `host_id` is not part of the signed deletion body, so callers that need to
+    /// pin the freed Host must compare it with their last verified current state.
+    pub async fn delete_person(
+        &self,
+        deletion: &PersonDeletion,
+    ) -> Result<PersonDeletionReceipt, ChainSdkError> {
+        let expected_digest = deletion.deletion_digest().map_err(person_control_error)?;
+        let mut url = self.url(&[
+            "person-control-states",
+            &deletion.body.person_id,
+            "deletions",
+        ])?;
+        url.query_pairs_mut()
+            .append_pair("nonce", &deletion.body.nonce);
+        let attested: AttestedPersonDeletionReceipt = self
+            .send_json(Method::POST, url, deletion, "person deletion")
+            .await?;
+        let trust_root = self.require_trusted_signer(&attested.proof.signer)?;
+        let receipt = verify_attested_person_deletion_receipt(
+            &attested,
+            trust_root,
+            &deletion.body.person_id,
+            &deletion.body.nonce,
+        )
+        .map_err(person_control_error)?;
+        if attested.proof.nonce != deletion.body.nonce
+            || receipt.person_id != deletion.body.person_id
+            || receipt.previous_epoch != deletion.body.previous_epoch
+            || receipt.previous_state_digest != deletion.body.previous_state_digest
+            || receipt.deletion_digest != expected_digest
+        {
+            return Err(ChainSdkError::AttestationInvalid(
+                "deletion receipt does not match the submitted Person deletion".into(),
+            ));
+        }
+        Ok(receipt)
+    }
+
     /// Anchor a backup head and verify the returned state reflects that anchor.
     pub async fn anchor_backup_head(
         &self,
@@ -347,9 +394,10 @@ fn person_control_error(error: did_sdk::person_control::PersonControlError) -> C
             ChainSdkError::InvalidArgument(error.to_string())
         }
         E::InvalidSignature(_) => ChainSdkError::Unauthorized(error.to_string()),
-        E::OperationMismatch(_) | E::HostProofMismatch(_) => {
+        E::OperationMismatch(_) | E::HostProofMismatch(_) | E::DeletionMismatch(_) => {
             ChainSdkError::InvalidArgument(error.to_string())
         }
+        E::DeletionStale => ChainSdkError::Unauthorized(error.to_string()),
         _ => ChainSdkError::AttestationInvalid(error.to_string()),
     }
 }
@@ -369,7 +417,7 @@ async fn decode_response<T: DeserializeOwned>(
         let message = format!("{context} failed with HTTP {status}: {text}");
         return Err(match status.as_u16() {
             401 | 403 => ChainSdkError::Unauthorized(message),
-            400 | 404 | 409 | 422 => ChainSdkError::InvalidArgument(message),
+            400 | 404 | 409 | 410 | 422 => ChainSdkError::InvalidArgument(message),
             _ => ChainSdkError::ChainUnavailable(message),
         });
     }
@@ -393,8 +441,9 @@ mod tests {
     use did_sdk::host::host_id_from_key_seed;
     use did_sdk::keyvault_core::crypto::ed25519::sign_with_seed;
     use did_sdk::person_control::{
-        InitialRegistrationBody, PERSON_CONTROL_STATE_ATTESTATION_DOMAIN, PersonActiveHost,
-        PersonControlState,
+        InitialRegistrationBody, PERSON_CONTROL_STATE_ATTESTATION_DOMAIN,
+        PERSON_DELETION_RECEIPT_ATTESTATION_DOMAIN, PersonActiveHost, PersonControlState,
+        PersonDeletion, PersonDeletionBody, PersonDeletionReceipt,
     };
     use serde_json::json;
     use wiremock::matchers::{method, path, query_param};
@@ -424,6 +473,67 @@ mod tests {
 
     fn state() -> PersonControlState {
         PersonControlState::initial(&registration_body()).unwrap()
+    }
+
+    fn deletion() -> PersonDeletion {
+        let state = state();
+        PersonDeletion::sign(
+            PersonDeletionBody {
+                person_id: state.person_id,
+                previous_epoch: state.epoch,
+                previous_state_digest: state.state_digest,
+                nonce: "00112233445566778899aabbccddee51".into(),
+                issued_at: now_unix(),
+            },
+            &[0x22; 32],
+            &[0x55; 32],
+        )
+        .unwrap()
+    }
+
+    fn deletion_receipt(deletion: &PersonDeletion) -> PersonDeletionReceipt {
+        PersonDeletionReceipt {
+            person_id: deletion.body.person_id.clone(),
+            previous_epoch: deletion.body.previous_epoch,
+            previous_state_digest: deletion.body.previous_state_digest.clone(),
+            host_id: host_id_from_key_seed(&[0x22; 32]),
+            retired_at: now_unix(),
+            deletion_digest: deletion.deletion_digest().unwrap(),
+        }
+    }
+
+    fn attested_deletion_receipt_json(
+        receipt: &PersonDeletionReceipt,
+        nonce: &str,
+    ) -> serde_json::Value {
+        let record_json = serde_json::to_string(receipt).unwrap();
+        let attested_at = now_unix();
+        let input = format!(
+            "{PERSON_DELETION_RECEIPT_ATTESTATION_DOMAIN}\n{nonce}\n{attested_at}\n{record_json}"
+        );
+        json!({
+            "receipt_json": record_json,
+            "proof": AnchorProof {
+                version: 1,
+                nonce: nonce.into(),
+                attested_at,
+                signer: root_did(),
+                signature: hex::encode(sign_with_seed(&ROOT_SEED, input.as_bytes())),
+            }
+        })
+    }
+
+    async fn serve_deletion_response(body: serde_json::Value, nonce: &str) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!(
+                "/person-control-states/{PERSON_ID}/deletions"
+            )))
+            .and(query_param("nonce", nonce))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        server
     }
 
     fn attested_state_json(state: &PersonControlState, nonce: &str) -> serde_json::Value {
@@ -542,6 +652,127 @@ mod tests {
         assert!(matches!(
             PersonControlClient::with_trust_roots(server.uri(), std::iter::empty::<String>()),
             Err(ChainSdkError::ConfigError(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn client_deletes_person_and_verifies_attested_receipt() {
+        let deletion = deletion();
+        let nonce = deletion.body.nonce.clone();
+        let receipt = deletion_receipt(&deletion);
+        let server =
+            serve_deletion_response(attested_deletion_receipt_json(&receipt, &nonce), &nonce).await;
+        let client = PersonControlClient::new(server.uri(), root_did()).unwrap();
+        let deleted = client.delete_person(&deletion).await.unwrap();
+        assert_eq!(deleted, receipt);
+        assert_eq!(deleted.person_id, PERSON_ID);
+        assert_eq!(deleted.previous_epoch, 1);
+        assert_eq!(deleted.deletion_digest, deletion.deletion_digest().unwrap());
+    }
+
+    #[tokio::test]
+    async fn client_rejects_deletion_receipt_binding_and_attestation_errors() {
+        let deletion = deletion();
+        let nonce = deletion.body.nonce.clone();
+        let receipt = deletion_receipt(&deletion);
+
+        let mut wrong_state = receipt.clone();
+        wrong_state.previous_state_digest = format!("blake2b:{}", hex::encode([0x99; 32]));
+        let server =
+            serve_deletion_response(attested_deletion_receipt_json(&wrong_state, &nonce), &nonce)
+                .await;
+        let client = PersonControlClient::new(server.uri(), root_did()).unwrap();
+        assert!(matches!(
+            client.delete_person(&deletion).await,
+            Err(ChainSdkError::AttestationInvalid(_))
+        ));
+
+        let mut wrong_digest = receipt.clone();
+        wrong_digest.deletion_digest = format!("blake2b:{}", hex::encode([0x98; 32]));
+        let server = serve_deletion_response(
+            attested_deletion_receipt_json(&wrong_digest, &nonce),
+            &nonce,
+        )
+        .await;
+        let client = PersonControlClient::new(server.uri(), root_did()).unwrap();
+        assert!(matches!(
+            client.delete_person(&deletion).await,
+            Err(ChainSdkError::AttestationInvalid(_))
+        ));
+
+        let mut wrong_epoch = receipt.clone();
+        wrong_epoch.previous_epoch += 1;
+        let server =
+            serve_deletion_response(attested_deletion_receipt_json(&wrong_epoch, &nonce), &nonce)
+                .await;
+        let client = PersonControlClient::new(server.uri(), root_did()).unwrap();
+        assert!(matches!(
+            client.delete_person(&deletion).await,
+            Err(ChainSdkError::AttestationInvalid(_))
+        ));
+
+        let mut wrong_person = receipt.clone();
+        wrong_person.person_id = "person:ffeeddccbbaa99887766554433221100".into();
+        let server = serve_deletion_response(
+            attested_deletion_receipt_json(&wrong_person, &nonce),
+            &nonce,
+        )
+        .await;
+        let client = PersonControlClient::new(server.uri(), root_did()).unwrap();
+        assert!(matches!(
+            client.delete_person(&deletion).await,
+            Err(ChainSdkError::AttestationInvalid(_))
+        ));
+
+        let server = serve_deletion_response(
+            attested_deletion_receipt_json(&receipt, "00112233445566778899aabbccddee99"),
+            &nonce,
+        )
+        .await;
+        let client = PersonControlClient::new(server.uri(), root_did()).unwrap();
+        assert!(matches!(
+            client.delete_person(&deletion).await,
+            Err(ChainSdkError::AttestationInvalid(_))
+        ));
+
+        let mut unpinned = attested_deletion_receipt_json(&receipt, &nonce);
+        unpinned["proof"]["signer"] = json!(host_id_from_key_seed(&[0x99; 32]));
+        let server = serve_deletion_response(unpinned, &nonce).await;
+        let client = PersonControlClient::new(server.uri(), root_did()).unwrap();
+        assert!(matches!(
+            client.delete_person(&deletion).await,
+            Err(ChainSdkError::AttestationInvalid(_))
+        ));
+
+        let server =
+            serve_deletion_response(attested_deletion_receipt_json(&receipt, &nonce), &nonce).await;
+        let wrong_root =
+            PersonControlClient::new(server.uri(), host_id_from_key_seed(&[0x99; 32])).unwrap();
+        assert!(matches!(
+            wrong_root.delete_person(&deletion).await,
+            Err(ChainSdkError::AttestationInvalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn client_maps_deletion_conflicts_to_invalid_argument() {
+        let deletion = deletion();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!(
+                "/person-control-states/{PERSON_ID}/deletions"
+            )))
+            .and(query_param("nonce", deletion.body.nonce.clone()))
+            .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+                "code": "PERSON_CONTROL_STATE_DELETED",
+                "message": "a different deletion already deleted this Person"
+            })))
+            .mount(&server)
+            .await;
+        let client = PersonControlClient::new(server.uri(), root_did()).unwrap();
+        assert!(matches!(
+            client.delete_person(&deletion).await,
+            Err(ChainSdkError::InvalidArgument(_))
         ));
     }
 }

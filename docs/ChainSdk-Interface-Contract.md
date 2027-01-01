@@ -123,6 +123,11 @@ requires `issuer_signing`. Centralized verifies the new-controller governance pr
   `Unsubscribe` is `FnOnce`; panicking callbacks are caught. `AssertionPurpose` is advisory and not
   part of the signed bytes; callers add their own payload domain separation.
   `sign_participant_assertion` uses the configured participant key.
+- **Person control transport.** `person_control::PersonControlClient` with pinned chain-owner
+  trust roots submits already-signed Person objects: initial registration, recovery transitions,
+  backup-head anchors, current-Host credential and host-operation requests, and
+  `delete_person(&PersonDeletion)`. Each response is verified against the pinned roots before it
+  is returned; the client never signs, derives keys, redirects or falls back to another URL.
 
 All records serialize with snake_case names; enum wire literals are the Rust variant names, except
 standard JSON names such as `assertionMethod`. The exact public fields are the Rust API; the fields
@@ -237,6 +242,32 @@ The registry is discovery/verification only. It never supplies or implies Servic
 did-sdk `PersonProviderPolicy`), and the default flag is only an App initial suggestion.
 PersonServiceRelationshipVC and Person credentials use the existing `IssuedVc` anchor and VC
 verification paths; no relationship anchor type is added.
+
+### 4.6 Person control transport evidence
+
+`PersonControlClient::new(endpoint, trust_root)` and `with_trust_roots` pin Ed25519 chain-owner
+roots at construction. The HTTP client disables redirects and accepts only http(s) endpoints
+without credentials, query or fragment. Every method verifies the attested proof signer is one of
+those roots and delegates to the matching did-sdk verifier:
+
+- `get_person_control_state`, `register_person_control_state` and `anchor_backup_head` return a
+  verified `PersonControlState` with proof nonce, Person/registration binding and freshness.
+  Registration replay for an existing Person succeeds; a Host occupied by another Person is the
+  chain-owner's 409 `PERSON_CONTROL_HOST_OCCUPIED` and maps to `InvalidArgument`.
+- `submit_recovery_transition` returns a verified `RecoveryTransitionReceipt` bound to the
+  transition digest and previous state. Exact replay of the last accepted transition is
+  idempotent even when its old Host has been reused.
+- `delete_person(&PersonDeletion)` posts to
+  `POST /person-control-states/{person_id}/deletions?nonce={body.nonce}` and returns a verified
+  `PersonDeletionReceipt`. It requires the attested proof signer in the pinned roots, proof
+  nonce == the signed deletion nonce, and exact receipt `person_id`, `previous_epoch`,
+  `previous_state_digest` and `deletion_digest`. The receipt is durable; verification does not
+  apply a read freshness window. The receipt's `host_id` is not inside the signed deletion body,
+  so a caller that pins the freed Host must compare it with its last verified state.
+- Exact deletion replay is idempotent and returns the stored receipt; a different deletion for
+  that Person conflicts (409, mapped to `InvalidArgument`). A tombstoned Person read, recovery,
+  credential, operation or head response is 410 Gone (mapped to `InvalidArgument` by the HTTP
+  client's generic client-error mapping).
 
 ## 5. Service identity, role bindings and ServiceSigner
 
