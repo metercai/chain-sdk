@@ -445,7 +445,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 [[package]]
 name = "did-sdk"
 version = "0.8.0"
-source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#a3024fbec65611f27d2c6b73720bd50694683561"
+source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#e9af52b9bc5125e2cf947511eb1673f7e0c435de"
 dependencies = [
  "argon2",
  "async-lock",
@@ -482,7 +482,7 @@ dependencies = [
 [[package]]
 name = "did-sdk-host-platform"
 version = "0.1.0"
-source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#a3024fbec65611f27d2c6b73720bd50694683561"
+source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#e9af52b9bc5125e2cf947511eb1673f7e0c435de"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -581,7 +581,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1432,7 +1432,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1631,7 +1631,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1979,7 +1979,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
