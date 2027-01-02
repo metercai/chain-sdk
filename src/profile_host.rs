@@ -10,6 +10,10 @@
 //! are not currentness reads: the same receipt may be returned by an exact replay. Fresh
 //! lifecycle, currentness and retirement reads use the symmetric 300-second `HostProof` window
 //! enforced by did-sdk.
+//!
+//! Methods whose names end in `_envelope` verify and return a [`VerifiedHostProof`] containing
+//! both the exact signed `HostProof` returned by chain-owner and the decoded endpoint payload.
+//! The corresponding method without that suffix returns only the decoded payload.
 
 use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -40,6 +44,27 @@ const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_MESSAGE_CHARS: usize = 512;
 const REDIRECT_ERROR_CODE: &str = "UNEXPECTED_REDIRECT";
 const HTTP_ERROR_CODE: &str = "HTTP_ERROR";
+
+/// A verified chain-owner `HostProof` together with its decoded endpoint payload.
+///
+/// `host_proof` is the exact signed envelope returned by chain-owner, including its `payload`
+/// JSON value and proof metadata, and is suitable for durable storage. `payload` is that same
+/// envelope payload decoded into the endpoint's closed Rust type after verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedHostProof<T> {
+    /// Exact signed `HostProof` envelope returned by chain-owner.
+    pub host_proof: HostProof,
+    /// Verified, decoded endpoint payload.
+    pub payload: T,
+}
+
+impl<T> VerifiedHostProof<T> {
+    /// Split the wrapper into the exact signed envelope and decoded payload.
+    #[must_use]
+    pub fn into_parts(self) -> (HostProof, T) {
+        (self.host_proof, self.payload)
+    }
+}
 
 /// chain-owner HTTP client bound to a pinned set of chain-owner attestation trust roots.
 #[derive(Clone)]
@@ -166,11 +191,11 @@ impl ProfileHostClient {
     /// The response is verified as a fresh `HostProof` with domain
     /// `aimail.authority-key-binding-status/v1`, decoded as [`AuthorityKeyBindingStatus`] and
     /// checked to name exactly the queried key DID. A signed `unbound` status is a valid result.
-    pub async fn authority_key_binding_status(
+    pub async fn authority_key_binding_status_envelope(
         &self,
         key_did: &str,
         nonce: &str,
-    ) -> Result<AuthorityKeyBindingStatus, ChainSdkError> {
+    ) -> Result<VerifiedHostProof<AuthorityKeyBindingStatus>, ChainSdkError> {
         validate_ed25519_did_key("key_did", key_did)?;
         validate_nonce("read nonce", nonce, 64)?;
         let url = self.url_with_nonce(&["authority-key-bindings", key_did], nonce)?;
@@ -183,7 +208,21 @@ impl ProfileHostClient {
                 "authority key binding status does not name the requested key DID",
             ));
         }
-        Ok(status)
+        Ok(VerifiedHostProof {
+            host_proof: proof,
+            payload: status,
+        })
+    }
+
+    /// Payload-only wrapper around [`Self::authority_key_binding_status_envelope`].
+    pub async fn authority_key_binding_status(
+        &self,
+        key_did: &str,
+        nonce: &str,
+    ) -> Result<AuthorityKeyBindingStatus, ChainSdkError> {
+        self.authority_key_binding_status_envelope(key_did, nonce)
+            .await
+            .map(|verified| verified.payload)
     }
 
     /// Submit an already-signed enrollment or migration reservation.
@@ -197,10 +236,10 @@ impl ProfileHostClient {
     /// A migration reservation's current-R0 signature cannot be checked here because the current
     /// PersonControlState is not part of this transport call; chain-owner verifies it on the
     /// request.
-    pub async fn create_host_reservation(
+    pub async fn create_host_reservation_envelope(
         &self,
         reservation: &HostReservation,
-    ) -> Result<HostReservationReceiptPayload, ChainSdkError> {
+    ) -> Result<VerifiedHostProof<HostReservationReceiptPayload>, ChainSdkError> {
         reservation
             .validate()
             .map_err(|error| request_error("HostReservation", error))?;
@@ -228,7 +267,20 @@ impl ProfileHostClient {
                 "host reservation receipt does not embed the submitted HostReservation",
             ));
         }
-        Ok(payload)
+        Ok(VerifiedHostProof {
+            host_proof: proof,
+            payload,
+        })
+    }
+
+    /// Payload-only wrapper around [`Self::create_host_reservation_envelope`].
+    pub async fn create_host_reservation(
+        &self,
+        reservation: &HostReservation,
+    ) -> Result<HostReservationReceiptPayload, ChainSdkError> {
+        self.create_host_reservation_envelope(reservation)
+            .await
+            .map(|verified| verified.payload)
     }
 
     /// Submit the Provider-signed enrollment activation for a reserved enrollment.
@@ -244,12 +296,12 @@ impl ProfileHostClient {
     /// deterministically built from the activation's initial registration, the returned HIA must
     /// equal the submitted HIA, and the active enrollment claim/reservation/Provider fields must
     /// match the path and activation.
-    pub async fn activate_enrollment(
+    pub async fn activate_enrollment_envelope(
         &self,
         reservation_id: &str,
         reservation_nonce: &str,
         activation: &ProviderHostActivation,
-    ) -> Result<HostEnrollmentActivationReceiptPayload, ChainSdkError> {
+    ) -> Result<VerifiedHostProof<HostEnrollmentActivationReceiptPayload>, ChainSdkError> {
         validate_reservation_id("reservation_id", reservation_id)?;
         validate_nonce("stored reservation nonce", reservation_nonce, 64)?;
         activation
@@ -313,7 +365,22 @@ impl ProfileHostClient {
                 "enrollment activation receipt HostClaim authority fields do not match the bootstrap acceptance",
             ));
         }
-        Ok(payload)
+        Ok(VerifiedHostProof {
+            host_proof: proof,
+            payload,
+        })
+    }
+
+    /// Payload-only wrapper around [`Self::activate_enrollment_envelope`].
+    pub async fn activate_enrollment(
+        &self,
+        reservation_id: &str,
+        reservation_nonce: &str,
+        activation: &ProviderHostActivation,
+    ) -> Result<HostEnrollmentActivationReceiptPayload, ChainSdkError> {
+        self.activate_enrollment_envelope(reservation_id, reservation_nonce, activation)
+            .await
+            .map(|verified| verified.payload)
     }
 
     /// Submit the Provider-signed enrollment activation for a known stored reservation.
@@ -322,11 +389,11 @@ impl ProfileHostClient {
     /// checks that the activation's IDs, bootstrap binding digest and acceptance/initial PCS
     /// authorities match that reservation, and then uses the reservation's stored nonce for the
     /// receipt proof check.
-    pub async fn activate_enrollment_for_reservation(
+    pub async fn activate_enrollment_for_reservation_envelope(
         &self,
         reservation: &HostReservation,
         activation: &ProviderHostActivation,
-    ) -> Result<HostEnrollmentActivationReceiptPayload, ChainSdkError> {
+    ) -> Result<VerifiedHostProof<HostEnrollmentActivationReceiptPayload>, ChainSdkError> {
         reservation
             .validate()
             .map_err(|error| request_error("HostReservation", error))?;
@@ -403,21 +470,32 @@ impl ProfileHostClient {
                 "HIA bootstrap binding does not match the stored reservation".into(),
             ));
         }
-        let payload = self
-            .activate_enrollment(
+        let verified = self
+            .activate_enrollment_envelope(
                 &reservation_id,
                 &reservation.body.reservation_nonce,
                 activation,
             )
             .await?;
-        if payload.host_claim.provider_authorization_digest
+        if verified.payload.host_claim.provider_authorization_digest
             != reservation.body.provider_authorization_digest
         {
             return Err(invalid_proof(
                 "enrollment activation receipt HostClaim Provider authorization digest does not match the stored reservation",
             ));
         }
-        Ok(payload)
+        Ok(verified)
+    }
+
+    /// Payload-only wrapper around [`Self::activate_enrollment_for_reservation_envelope`].
+    pub async fn activate_enrollment_for_reservation(
+        &self,
+        reservation: &HostReservation,
+        activation: &ProviderHostActivation,
+    ) -> Result<HostEnrollmentActivationReceiptPayload, ChainSdkError> {
+        self.activate_enrollment_for_reservation_envelope(reservation, activation)
+            .await
+            .map(|verified| verified.payload)
     }
 
     /// Submit a signed v2 migration activation for a reserved migration.
@@ -428,11 +506,11 @@ impl ProfileHostClient {
     /// Host, HKB, HIA, A1/R1 and epoch/previous-digest references; the retired source HostClaim
     /// and retirement attestation must match each other and the transition nonce's deterministic
     /// retirement ID. The transition's current-R0 signature is verified by chain-owner, not here.
-    pub async fn activate_migration(
+    pub async fn activate_migration_envelope(
         &self,
         reservation_id: &str,
         transition: &RecoveryTransitionV2,
-    ) -> Result<HostMigrationActivationReceiptPayload, ChainSdkError> {
+    ) -> Result<VerifiedHostProof<HostMigrationActivationReceiptPayload>, ChainSdkError> {
         validate_reservation_id("reservation_id", reservation_id)?;
         validate_nonce("RecoveryTransition v2 nonce", &transition.body.nonce, 64)?;
         transition
@@ -519,7 +597,21 @@ impl ProfileHostClient {
                 "migration activation retirement attestation retired_at is later than the receipt proof",
             ));
         }
-        Ok(payload)
+        Ok(VerifiedHostProof {
+            host_proof: proof,
+            payload,
+        })
+    }
+
+    /// Payload-only wrapper around [`Self::activate_migration_envelope`].
+    pub async fn activate_migration(
+        &self,
+        reservation_id: &str,
+        transition: &RecoveryTransitionV2,
+    ) -> Result<HostMigrationActivationReceiptPayload, ChainSdkError> {
+        self.activate_migration_envelope(reservation_id, transition)
+            .await
+            .map(|verified| verified.payload)
     }
 
     /// Submit an already-signed current-R0 cancellation for a Reserved HostReservation.
@@ -536,10 +628,10 @@ impl ProfileHostClient {
     /// by the current PersonControlState R0, which this payload does not carry; use
     /// [`Self::cancel_reservation_with_current_recovery_authority`] to complete signature
     /// verification against the stored current PCS R0.
-    pub async fn cancel_reservation(
+    pub async fn cancel_reservation_envelope(
         &self,
         cancel: &HostReservationCancel,
-    ) -> Result<HostReservationCancelReceiptPayload, ChainSdkError> {
+    ) -> Result<VerifiedHostProof<HostReservationCancelReceiptPayload>, ChainSdkError> {
         cancel
             .validate()
             .map_err(|error| request_error("HostReservationCancel", error))?;
@@ -555,7 +647,20 @@ impl ProfileHostClient {
         )
         .map_err(|error| proof_error("host reservation cancel receipt", error))?;
         verify_cancel_receipt(&payload, cancel)?;
-        Ok(payload)
+        Ok(VerifiedHostProof {
+            host_proof: proof,
+            payload,
+        })
+    }
+
+    /// Payload-only wrapper around [`Self::cancel_reservation_envelope`].
+    pub async fn cancel_reservation(
+        &self,
+        cancel: &HostReservationCancel,
+    ) -> Result<HostReservationCancelReceiptPayload, ChainSdkError> {
+        self.cancel_reservation_envelope(cancel)
+            .await
+            .map(|verified| verified.payload)
     }
 
     /// Submit a cancellation and verify the current-R0 signature against a supplied R0.
@@ -564,11 +669,11 @@ impl ProfileHostClient {
     /// PersonControlState R0 that chain-owner used to authorize the migration cancellation. For
     /// an enrollment cancellation the stored reserved HostClaim R0 may be supplied instead, but
     /// [`Self::cancel_reservation`] already verifies it from the returned HostClaim.
-    pub async fn cancel_reservation_with_current_recovery_authority(
+    pub async fn cancel_reservation_with_current_recovery_authority_envelope(
         &self,
         cancel: &HostReservationCancel,
         current_recovery_authority: &str,
-    ) -> Result<HostReservationCancelReceiptPayload, ChainSdkError> {
+    ) -> Result<VerifiedHostProof<HostReservationCancelReceiptPayload>, ChainSdkError> {
         cancel
             .validate()
             .map_err(|error| request_error("HostReservationCancel", error))?;
@@ -587,7 +692,25 @@ impl ProfileHostClient {
             )
             .map_err(|error| proof_error("host reservation cancel receipt", error))?;
         verify_cancel_receipt(&payload, cancel)?;
-        Ok(payload)
+        Ok(VerifiedHostProof {
+            host_proof: proof,
+            payload,
+        })
+    }
+
+    /// Payload-only wrapper around
+    /// [`Self::cancel_reservation_with_current_recovery_authority_envelope`].
+    pub async fn cancel_reservation_with_current_recovery_authority(
+        &self,
+        cancel: &HostReservationCancel,
+        current_recovery_authority: &str,
+    ) -> Result<HostReservationCancelReceiptPayload, ChainSdkError> {
+        self.cancel_reservation_with_current_recovery_authority_envelope(
+            cancel,
+            current_recovery_authority,
+        )
+        .await
+        .map(|verified| verified.payload)
     }
 
     /// Read the Host-only lifecycle status with a fresh `nonce`.
@@ -596,11 +719,11 @@ impl ProfileHostClient {
     /// and decoded as [`HostLifecycleStatus`]; the returned HostID must equal the requested
     /// HostID. Retired Hosts are valid lifecycle results. A lifecycle proof is not Person
     /// currentness.
-    pub async fn host_lifecycle_status(
+    pub async fn host_lifecycle_status_envelope(
         &self,
         host_id: &str,
         nonce: &str,
-    ) -> Result<HostLifecycleStatus, ChainSdkError> {
+    ) -> Result<VerifiedHostProof<HostLifecycleStatus>, ChainSdkError> {
         validate_ed25519_did_key("host_id", host_id)?;
         validate_nonce("read nonce", nonce, 64)?;
         let url = self.url_with_nonce(&["hosts", host_id, "lifecycle-status"], nonce)?;
@@ -613,7 +736,21 @@ impl ProfileHostClient {
                 "host lifecycle status does not name the requested HostID",
             ));
         }
-        Ok(status)
+        Ok(VerifiedHostProof {
+            host_proof: proof,
+            payload: status,
+        })
+    }
+
+    /// Payload-only wrapper around [`Self::host_lifecycle_status_envelope`].
+    pub async fn host_lifecycle_status(
+        &self,
+        host_id: &str,
+        nonce: &str,
+    ) -> Result<HostLifecycleStatus, ChainSdkError> {
+        self.host_lifecycle_status_envelope(host_id, nonce)
+            .await
+            .map(|verified| verified.payload)
     }
 
     /// Read and strictly verify the Person-aware Host currentness bundle with a fresh `nonce`.
@@ -624,11 +761,11 @@ impl ProfileHostClient {
     /// Host signatures. This method is strict currentness: an independently revoked/expired HIA,
     /// a retired/absent HIA, or any non-active HostClaim is rejected. The returned bundle's
     /// PersonID must equal the requested PersonID.
-    pub async fn person_host_currentness(
+    pub async fn person_host_currentness_envelope(
         &self,
         person_id: &str,
         nonce: &str,
-    ) -> Result<HostCurrentnessBundle, ChainSdkError> {
+    ) -> Result<VerifiedHostProof<HostCurrentnessBundle>, ChainSdkError> {
         validate_person_id("person_id", person_id)?;
         validate_nonce("read nonce", nonce, 64)?;
         let url = self.url_with_nonce(
@@ -644,7 +781,21 @@ impl ProfileHostClient {
                 "person host currentness bundle does not name the requested PersonID",
             ));
         }
-        Ok(bundle)
+        Ok(VerifiedHostProof {
+            host_proof: proof,
+            payload: bundle,
+        })
+    }
+
+    /// Payload-only wrapper around [`Self::person_host_currentness_envelope`].
+    pub async fn person_host_currentness(
+        &self,
+        person_id: &str,
+        nonce: &str,
+    ) -> Result<HostCurrentnessBundle, ChainSdkError> {
+        self.person_host_currentness_envelope(person_id, nonce)
+            .await
+            .map(|verified| verified.payload)
     }
 
     /// Read and verify a lifecycle-only Person Host bundle with a fresh `nonce`.
@@ -655,11 +806,11 @@ impl ProfileHostClient {
     /// `expired` result is committed-but-unusable lifecycle evidence; callers MUST NOT treat it
     /// as currentness or use it to authorize credentials, Service relationships or Profile
     /// operations. A retired or absent HIA and any non-active HostClaim remain invalid.
-    pub async fn person_host_currentness_lifecycle_only(
+    pub async fn person_host_currentness_lifecycle_only_envelope(
         &self,
         person_id: &str,
         nonce: &str,
-    ) -> Result<HostCurrentnessBundle, ChainSdkError> {
+    ) -> Result<VerifiedHostProof<HostCurrentnessBundle>, ChainSdkError> {
         validate_person_id("person_id", person_id)?;
         validate_nonce("read nonce", nonce, 64)?;
         let url = self.url_with_nonce(
@@ -681,7 +832,22 @@ impl ProfileHostClient {
                 "person host lifecycle-only currentness bundle does not name the requested PersonID",
             ));
         }
-        Ok(bundle)
+        Ok(VerifiedHostProof {
+            host_proof: proof,
+            payload: bundle,
+        })
+    }
+
+    /// Payload-only wrapper around
+    /// [`Self::person_host_currentness_lifecycle_only_envelope`].
+    pub async fn person_host_currentness_lifecycle_only(
+        &self,
+        person_id: &str,
+        nonce: &str,
+    ) -> Result<HostCurrentnessBundle, ChainSdkError> {
+        self.person_host_currentness_lifecycle_only_envelope(person_id, nonce)
+            .await
+            .map(|verified| verified.payload)
     }
 
     /// Read a fresh retirement-attestation proof for `host_id` with a fresh `nonce`.
@@ -696,11 +862,11 @@ impl ProfileHostClient {
     /// status. Callers that need that cross-check must pair it with a fresh
     /// [`Self::host_lifecycle_status`] read and use
     /// [`verify_retirement_attestation_against_lifecycle`].
-    pub async fn host_retirement_attestation(
+    pub async fn host_retirement_attestation_envelope(
         &self,
         host_id: &str,
         nonce: &str,
-    ) -> Result<HostRetirementAttestation, ChainSdkError> {
+    ) -> Result<VerifiedHostProof<HostRetirementAttestation>, ChainSdkError> {
         validate_ed25519_did_key("host_id", host_id)?;
         validate_nonce("read nonce", nonce, 64)?;
         let url = self.url_with_nonce(&["hosts", host_id, "retirement-attestation"], nonce)?;
@@ -722,7 +888,21 @@ impl ProfileHostClient {
                 "host retirement attestation retired_at is later than the read proof",
             ));
         }
-        Ok(attestation)
+        Ok(VerifiedHostProof {
+            host_proof: proof,
+            payload: attestation,
+        })
+    }
+
+    /// Payload-only wrapper around [`Self::host_retirement_attestation_envelope`].
+    pub async fn host_retirement_attestation(
+        &self,
+        host_id: &str,
+        nonce: &str,
+    ) -> Result<HostRetirementAttestation, ChainSdkError> {
+        self.host_retirement_attestation_envelope(host_id, nonce)
+            .await
+            .map(|verified| verified.payload)
     }
 
     /// Submit an existing signed `PersonDeletion` to the Profile Host deletion route.
@@ -737,10 +917,10 @@ impl ProfileHostClient {
     ///
     /// The request's recovery-authority signature is verified by chain-owner against the current
     /// PersonControlState; this transport call does not carry that current state.
-    pub async fn delete_person(
+    pub async fn delete_person_envelope(
         &self,
         deletion: &PersonDeletion,
-    ) -> Result<HostDeletionResultPayload, ChainSdkError> {
+    ) -> Result<VerifiedHostProof<HostDeletionResultPayload>, ChainSdkError> {
         deletion
             .body
             .validate()
@@ -861,7 +1041,20 @@ impl ProfileHostClient {
                 "person deletion result retirement attestation retired_at does not match the deletion receipt",
             ));
         }
-        Ok(payload)
+        Ok(VerifiedHostProof {
+            host_proof: proof,
+            payload,
+        })
+    }
+
+    /// Payload-only wrapper around [`Self::delete_person_envelope`].
+    pub async fn delete_person(
+        &self,
+        deletion: &PersonDeletion,
+    ) -> Result<HostDeletionResultPayload, ChainSdkError> {
+        self.delete_person_envelope(deletion)
+            .await
+            .map(|verified| verified.payload)
     }
 }
 
@@ -2066,6 +2259,18 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
             .mount(server)
             .await;
+    }
+
+    fn assert_verified_envelope<T: PartialEq + std::fmt::Debug>(
+        verified: VerifiedHostProof<T>,
+        expected_payload: &T,
+        expected_proof: &HostProof,
+    ) {
+        assert_eq!(&verified.payload, expected_payload);
+        assert_eq!(&verified.host_proof, expected_proof);
+        let (proof, payload) = verified.into_parts();
+        assert_eq!(&proof, expected_proof);
+        assert_eq!(&payload, expected_payload);
     }
 
     #[test]
@@ -3388,5 +3593,300 @@ mod tests {
                 .await,
             Err(ChainSdkError::AttestationInvalid(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn receipt_envelope_variants_return_exact_host_proofs() {
+        let f = enrollment_fixture();
+        let now = now_unix();
+
+        let reservation_payload = HostReservationReceiptPayload {
+            host_reservation: f.reservation.clone(),
+            host_bootstrap_binding: f.binding.clone(),
+            host_claim: reserved_claim(&f),
+        };
+        let reservation_proof = chain_proof(
+            &reservation_payload,
+            HOST_RESERVATION_RECEIPT_PROOF_DOMAIN,
+            &f.body.reservation_nonce,
+            now,
+        );
+        let server = MockServer::start().await;
+        mount_post(
+            &server,
+            "/host-reservations".to_string(),
+            serde_json::to_value(&reservation_proof).unwrap(),
+        )
+        .await;
+        let client = client_for(&server);
+        let verified = client
+            .create_host_reservation_envelope(&f.reservation)
+            .await
+            .unwrap();
+        assert_verified_envelope(verified, &reservation_payload, &reservation_proof);
+
+        let activation = activation_fixture(&f);
+        let activation_payload = enrollment_receipt_payload(&f, &activation);
+        let activation_proof = chain_proof(
+            &activation_payload,
+            HOST_ENROLLMENT_ACTIVATION_RECEIPT_PROOF_DOMAIN,
+            &f.body.reservation_nonce,
+            now,
+        );
+        let server = MockServer::start().await;
+        mount_post(
+            &server,
+            format!(
+                "/host-reservations/{}/enrollment-activation",
+                f.binding.reservation_id
+            ),
+            serde_json::to_value(&activation_proof).unwrap(),
+        )
+        .await;
+        let client = client_for(&server);
+        let verified = client
+            .activate_enrollment_envelope(
+                &f.binding.reservation_id,
+                &f.body.reservation_nonce,
+                &activation,
+            )
+            .await
+            .unwrap();
+        assert_verified_envelope(verified, &activation_payload, &activation_proof);
+        let verified = client
+            .activate_enrollment_for_reservation_envelope(&f.reservation, &activation)
+            .await
+            .unwrap();
+        assert_verified_envelope(verified, &activation_payload, &activation_proof);
+
+        let m = migration_fixture();
+        let migration_payload = migration_receipt_payload(&m);
+        let migration_proof = chain_proof(
+            &migration_payload,
+            HOST_MIGRATION_ACTIVATION_RECEIPT_PROOF_DOMAIN,
+            &m.transition.body.nonce,
+            now,
+        );
+        let server = MockServer::start().await;
+        mount_post(
+            &server,
+            format!(
+                "/host-reservations/{}/migration-activation",
+                m.binding.reservation_id
+            ),
+            serde_json::to_value(&migration_proof).unwrap(),
+        )
+        .await;
+        let client = client_for(&server);
+        let verified = client
+            .activate_migration_envelope(&m.binding.reservation_id, &m.transition)
+            .await
+            .unwrap();
+        assert_verified_envelope(verified, &migration_payload, &migration_proof);
+
+        let (enrollment_cancel, enrollment_cancel_payload) =
+            enrollment_cancel_fixture(&f, &nonce(0x56), 1000, 1100);
+        let enrollment_cancel_proof = chain_proof(
+            &enrollment_cancel_payload,
+            HOST_RESERVATION_CANCEL_RECEIPT_PROOF_DOMAIN,
+            &enrollment_cancel.nonce,
+            now,
+        );
+        let server = MockServer::start().await;
+        mount_post(
+            &server,
+            format!(
+                "/host-reservations/{}/cancel",
+                enrollment_cancel.reservation_id
+            ),
+            serde_json::to_value(&enrollment_cancel_proof).unwrap(),
+        )
+        .await;
+        let client = client_for(&server);
+        let verified = client
+            .cancel_reservation_envelope(&enrollment_cancel)
+            .await
+            .unwrap();
+        assert_verified_envelope(
+            verified,
+            &enrollment_cancel_payload,
+            &enrollment_cancel_proof,
+        );
+
+        let (migration_cancel, migration_cancel_payload) =
+            migration_cancel_fixture(&m, &nonce(0x57), 1000, 1300);
+        let migration_cancel_proof = chain_proof(
+            &migration_cancel_payload,
+            HOST_RESERVATION_CANCEL_RECEIPT_PROOF_DOMAIN,
+            &migration_cancel.nonce,
+            now,
+        );
+        let server = MockServer::start().await;
+        mount_post(
+            &server,
+            format!(
+                "/host-reservations/{}/cancel",
+                migration_cancel.reservation_id
+            ),
+            serde_json::to_value(&migration_cancel_proof).unwrap(),
+        )
+        .await;
+        let client = client_for(&server);
+        let verified = client
+            .cancel_reservation_with_current_recovery_authority_envelope(
+                &migration_cancel,
+                &d(SOURCE_R0),
+            )
+            .await
+            .unwrap();
+        assert_verified_envelope(verified, &migration_cancel_payload, &migration_cancel_proof);
+    }
+
+    #[tokio::test]
+    async fn read_envelope_variants_return_exact_host_proofs() {
+        let f = enrollment_fixture();
+        let now = now_unix();
+
+        let authority_status = bound_provider_authority_status();
+        let authority_nonce = nonce(0x81);
+        let authority_proof = chain_proof(
+            &authority_status,
+            AUTHORITY_KEY_BINDING_STATUS_PROOF_DOMAIN,
+            &authority_nonce,
+            now,
+        );
+        let server = MockServer::start().await;
+        mount_get(
+            &server,
+            format!("/authority-key-bindings/{}", d(PROVIDER)),
+            &authority_nonce,
+            serde_json::to_value(&authority_proof).unwrap(),
+        )
+        .await;
+        let client = client_for(&server);
+        let verified = client
+            .authority_key_binding_status_envelope(&d(PROVIDER), &authority_nonce)
+            .await
+            .unwrap();
+        assert_verified_envelope(verified, &authority_status, &authority_proof);
+
+        let lifecycle = active_lifecycle(&f, 7, 8);
+        let lifecycle_nonce = nonce(0x82);
+        let lifecycle_proof = chain_proof(
+            &lifecycle,
+            HOST_LIFECYCLE_STATUS_PROOF_DOMAIN,
+            &lifecycle_nonce,
+            now,
+        );
+        let server = MockServer::start().await;
+        mount_get(
+            &server,
+            format!("/hosts/{}/lifecycle-status", d(HOST)),
+            &lifecycle_nonce,
+            serde_json::to_value(&lifecycle_proof).unwrap(),
+        )
+        .await;
+        let client = client_for(&server);
+        let verified = client
+            .host_lifecycle_status_envelope(&d(HOST), &lifecycle_nonce)
+            .await
+            .unwrap();
+        assert_verified_envelope(verified, &lifecycle, &lifecycle_proof);
+
+        let bundle = bundle_fixture(&f, 7, 8);
+        let currentness_nonce = nonce(0x83);
+        let currentness_proof = chain_proof(
+            &bundle,
+            PERSON_HOST_CURRENTNESS_PROOF_DOMAIN,
+            &currentness_nonce,
+            now,
+        );
+        let server = MockServer::start().await;
+        mount_get(
+            &server,
+            format!("/person-control-states/{PERSON_ID}/host-currentness"),
+            &currentness_nonce,
+            serde_json::to_value(&currentness_proof).unwrap(),
+        )
+        .await;
+        let client = client_for(&server);
+        let verified = client
+            .person_host_currentness_envelope(PERSON_ID, &currentness_nonce)
+            .await
+            .unwrap();
+        assert_verified_envelope(verified, &bundle, &currentness_proof);
+
+        let mut lifecycle_only_bundle = bundle.clone();
+        lifecycle_only_bundle.host_lifecycle.hia_state = Some(HiaState::Revoked);
+        let lifecycle_only_nonce = nonce(0x84);
+        let lifecycle_only_proof = chain_proof(
+            &lifecycle_only_bundle,
+            PERSON_HOST_CURRENTNESS_PROOF_DOMAIN,
+            &lifecycle_only_nonce,
+            now,
+        );
+        let server = MockServer::start().await;
+        mount_get(
+            &server,
+            format!("/person-control-states/{PERSON_ID}/host-currentness"),
+            &lifecycle_only_nonce,
+            serde_json::to_value(&lifecycle_only_proof).unwrap(),
+        )
+        .await;
+        let client = client_for(&server);
+        let verified = client
+            .person_host_currentness_lifecycle_only_envelope(PERSON_ID, &lifecycle_only_nonce)
+            .await
+            .unwrap();
+        assert_verified_envelope(verified, &lifecycle_only_bundle, &lifecycle_only_proof);
+
+        let attestation = retirement_read_fixture(&f, now.saturating_sub(30), 9, 10);
+        let retirement_nonce = nonce(0x85);
+        let retirement_proof = chain_proof(
+            &attestation,
+            HOST_RETIREMENT_ATTESTATION_READ_PROOF_DOMAIN,
+            &retirement_nonce,
+            now,
+        );
+        let server = MockServer::start().await;
+        mount_get(
+            &server,
+            format!("/hosts/{}/retirement-attestation", d(HOST)),
+            &retirement_nonce,
+            serde_json::to_value(&retirement_proof).unwrap(),
+        )
+        .await;
+        let client = client_for(&server);
+        let verified = client
+            .host_retirement_attestation_envelope(&d(HOST), &retirement_nonce)
+            .await
+            .unwrap();
+        assert_verified_envelope(verified, &attestation, &retirement_proof);
+    }
+
+    #[tokio::test]
+    async fn deletion_envelope_preserves_exact_host_proof() {
+        let f = enrollment_fixture();
+        let now = now_unix();
+        let fixture = deletion_fixture(&f, now.saturating_sub(5), now);
+        let proof = chain_proof(
+            &fixture.payload,
+            PERSON_DELETION_RESULT_PROOF_DOMAIN,
+            &fixture.deletion.body.nonce,
+            now,
+        );
+        let server = MockServer::start().await;
+        mount_post_without_query_nonce(
+            &server,
+            format!("/person-control-states/{PERSON_ID}/deletions"),
+            serde_json::to_value(&proof).unwrap(),
+        )
+        .await;
+        let client = client_for(&server);
+        let verified = client
+            .delete_person_envelope(&fixture.deletion)
+            .await
+            .unwrap();
+        assert_verified_envelope(verified, &fixture.payload, &proof);
     }
 }
