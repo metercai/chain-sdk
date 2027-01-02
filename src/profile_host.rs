@@ -16,7 +16,7 @@
 //! The corresponding method without that suffix returns only the decoded payload.
 
 use std::net::IpAddr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use did_sdk::host_lifecycle::{
     AuthorityKeyBindingStatus, HOST_RESERVATION_HOST_KEY_DOMAIN,
@@ -25,14 +25,15 @@ use did_sdk::host_lifecycle::{
     HostEnrollmentActivationReceiptPayload, HostLifecycleError, HostLifecycleStatus,
     HostMigrationActivationReceiptPayload, HostProof, HostReservation, HostReservationCancel,
     HostReservationCancelReceiptPayload, HostReservationReceiptPayload, HostRetirementAttestation,
-    HostRetirementReason, ProviderHostActivation, RECOVERY_TRANSITION_V2_HOST_KEY_DOMAIN,
-    RECOVERY_TRANSITION_V2_PERSON_AUTHORITY_DOMAIN,
+    HostRetirementReason, ProfileHostBackupHeadAnchor, ProviderHostActivation,
+    RECOVERY_TRANSITION_V2_HOST_KEY_DOMAIN, RECOVERY_TRANSITION_V2_PERSON_AUTHORITY_DOMAIN,
     RECOVERY_TRANSITION_V2_RECOVERY_AUTHORITY_DOMAIN, RecoveryTransitionV2, ReservationKind,
     RetirementClaimState, RetirementIdInput,
 };
 use did_sdk::keyvault_core::crypto::decode_did_key_pubkey;
 use did_sdk::person_control::{
-    PersonControlError, PersonControlState, PersonDeletion, verify_object_signature,
+    AttestedPersonControlState, PersonControlError, PersonControlState, PersonDeletion,
+    verify_attested_person_control_state, verify_object_signature,
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,8 @@ use serde::{Deserialize, Serialize};
 use crate::ChainSdkError;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
+const MIN_TIMEOUT: Duration = Duration::from_millis(1);
+const MAX_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_MESSAGE_CHARS: usize = 512;
 const REDIRECT_ERROR_CODE: &str = "UNEXPECTED_REDIRECT";
@@ -90,7 +93,7 @@ impl ProfileHostClient {
     ///
     /// The set comes from trusted configuration/distribution and is never read from a response,
     /// QR code or request body. Each response proof signer must be one of these roots and verify
-    /// under that root.
+    /// under that root. Requests use the default 10-second timeout.
     pub fn with_trust_roots<I, S>(
         endpoint: impl Into<String>,
         trust_roots: I,
@@ -99,6 +102,35 @@ impl ProfileHostClient {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        Self::with_trust_roots_and_timeout(
+            endpoint,
+            trust_roots,
+            Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        )
+    }
+
+    /// Build a client for one chain-owner endpoint with pinned trust roots and a request timeout.
+    ///
+    /// The timeout applies to each HTTP request (connect/read/total) and must be between 1
+    /// millisecond and 300 seconds inclusive. Redirects remain disabled. The trust roots come from
+    /// trusted configuration/distribution and are never read from a response, QR code or request
+    /// body.
+    pub fn with_trust_roots_and_timeout<I, S>(
+        endpoint: impl Into<String>,
+        trust_roots: I,
+        timeout: Duration,
+    ) -> Result<Self, ChainSdkError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        if timeout < MIN_TIMEOUT || timeout > MAX_TIMEOUT {
+            return Err(ChainSdkError::ConfigError(format!(
+                "Profile Host request timeout must be between {}ms and {}s inclusive",
+                MIN_TIMEOUT.as_millis(),
+                MAX_TIMEOUT.as_secs()
+            )));
+        }
         let mut pinned = Vec::new();
         for trust_root in trust_roots {
             let trust_root = trust_root.into();
@@ -120,7 +152,7 @@ impl ProfileHostClient {
         let endpoint = endpoint.trim_end_matches('/');
         validate_endpoint(endpoint)?;
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+            .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| {
@@ -137,6 +169,18 @@ impl ProfileHostClient {
     #[must_use]
     pub fn trusted_roots(&self) -> &[String] {
         &self.trust_roots
+    }
+
+    fn trusted_attestation_root(&self, signer: &str) -> Result<&str, ChainSdkError> {
+        self.trust_roots
+            .iter()
+            .find(|root| root.as_str() == signer)
+            .map(String::as_str)
+            .ok_or_else(|| {
+                invalid_proof(
+                    "Profile Host backup-head receipt signer is not one of the pinned trust roots",
+                )
+            })
     }
 
     fn url(&self, path_segments: &[&str]) -> Result<Url, ChainSdkError> {
@@ -184,6 +228,37 @@ impl ProfileHostClient {
             .await
             .map_err(|error| ChainSdkError::NetworkError(format!("{context}: {error}")))?;
         decode_proof_response(response, context).await
+    }
+
+    async fn put_attested_person_control_state<B: Serialize>(
+        &self,
+        url: Url,
+        body: &B,
+        context: &str,
+    ) -> Result<AttestedPersonControlState, ChainSdkError> {
+        let response = self
+            .http
+            .put(url)
+            .json(body)
+            .send()
+            .await
+            .map_err(|error| ChainSdkError::NetworkError(format!("{context}: {error}")))?;
+        let status = response.status();
+        let no_store = has_no_store_cache_control(response.headers());
+        let body = read_bounded_body(response, context).await?;
+        if !status.is_success() {
+            return Err(chain_owner_rejection(status, &body, context));
+        }
+        if !no_store {
+            return Err(invalid_proof(&format!(
+                "{context}: success response is missing Cache-Control: no-store"
+            )));
+        }
+        serde_json::from_slice::<AttestedPersonControlState>(&body).map_err(|error| {
+            ChainSdkError::AttestationInvalid(format!(
+                "{context}: response is not a valid AttestedPersonControlState: {error}"
+            ))
+        })
     }
 
     /// Read the signed authority key-role binding for `key_did` with a fresh `nonce`.
@@ -1056,6 +1131,62 @@ impl ProfileHostClient {
             .await
             .map(|verified| verified.payload)
     }
+
+    /// Anchor a Profile Host backup head on the retained `PUT /backup-heads/{backup_set_id}` route.
+    ///
+    /// The already-signed [`ProfileHostBackupHeadAnchor`] is validated with did-sdk before
+    /// transport, including its exactly-64-lowercase-hex nonce and non-zero `issued_at`. The
+    /// request path uses the body's `backup_set_id`.
+    ///
+    /// The returned [`AttestedPersonControlState`] is the existing PCS attestation write receipt,
+    /// not a `HostProof` and not currentness. The method verifies its proof domain, pinned
+    /// chain-owner signer, anchor nonce, 300-second attested-state freshness window and PersonID
+    /// through the existing did-sdk attested-state verifier. It also verifies the submitted
+    /// HostKey signature against the returned PCS active Host and requires the returned active
+    /// collection/head to equal the submitted `backup_set_id`, `revision` and `digest`. Redirects,
+    /// HTTP errors, malformed or unknown receipt fields and success responses without
+    /// `Cache-Control: no-store` are rejected. The caller must re-read a fresh bundle/head after a
+    /// successful write before the next Backup Service operation.
+    pub async fn anchor_profile_host_backup_head(
+        &self,
+        anchor: &ProfileHostBackupHeadAnchor,
+    ) -> Result<AttestedPersonControlState, ChainSdkError> {
+        anchor
+            .validate()
+            .map_err(|error| request_error("ProfileHostBackupHeadAnchor", error))?;
+        let url = self.url(&["backup-heads", &anchor.body.backup_set_id])?;
+        let attested = self
+            .put_attested_person_control_state(url, anchor, "profile host backup head anchor")
+            .await?;
+        let trust_root = self.trusted_attestation_root(&attested.proof.signer)?;
+        let state = verify_attested_person_control_state(
+            &attested,
+            trust_root,
+            &anchor.body.person_id,
+            &anchor.body.nonce,
+            now_unix(),
+        )
+        .map_err(|error| {
+            person_control_attestation_error("profile host backup head receipt", error)
+        })?;
+        anchor
+            .verify_for_state(&state)
+            .map_err(|error| proof_error("profile host backup head receipt host binding", error))?;
+        let Some(head) = state.backup_head.as_ref() else {
+            return Err(invalid_proof(
+                "profile host backup head receipt has no anchored backup head",
+            ));
+        };
+        if state.active_backup_set_id.as_deref() != Some(anchor.body.backup_set_id.as_str())
+            || head.revision != anchor.body.revision
+            || head.digest != anchor.body.digest
+        {
+            return Err(invalid_proof(
+                "profile host backup head receipt does not match the submitted collection, revision and digest",
+            ));
+        }
+        Ok(attested)
+    }
 }
 
 /// Cross-check a verified retirement attestation against a verified lifecycle status.
@@ -1202,6 +1333,15 @@ struct ChainOwnerErrorEnvelope {
     code: String,
     #[serde(default)]
     message: String,
+}
+
+fn has_no_store_cache_control(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get_all(reqwest::header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"))
 }
 
 fn chain_owner_rejection(status: reqwest::StatusCode, body: &[u8], context: &str) -> ChainSdkError {
@@ -1448,6 +1588,10 @@ fn person_control_request_error(context: &str, error: PersonControlError) -> Cha
     }
 }
 
+fn person_control_attestation_error(context: &str, error: PersonControlError) -> ChainSdkError {
+    ChainSdkError::AttestationInvalid(format!("{context}: {error}"))
+}
+
 fn proof_error(context: &str, error: HostLifecycleError) -> ChainSdkError {
     ChainSdkError::AttestationInvalid(format!("{context}: {error}"))
 }
@@ -1468,6 +1612,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use did_sdk::anchor::AnchorProof;
     use did_sdk::host::{
         HOST_KEY_BINDING_PROFILE, HOST_ROOT_SCHEME, HostKeyBinding, host_id_from_key_seed,
     };
@@ -1487,14 +1632,16 @@ mod tests {
         HostRetirementAttestation, HostRetirementReason, PERSON_DELETION_RESULT_PROOF_DOMAIN,
         PERSON_HOST_CURRENTNESS_PROFILE, PERSON_HOST_CURRENTNESS_PROOF_DOMAIN,
         PROVIDER_HOST_ACTIVATION_PROFILE, PROVIDER_RESERVATION_AUTHORIZATION_PROFILE,
-        PersonTombstone, PersonTombstoneCause, ProviderHostActivation,
-        ProviderReservationAuthorization, RecoveryTransitionV2, RecoveryTransitionV2Body,
-        ReservationKind, RetirementClaimState, RetirementIdInput,
+        PersonTombstone, PersonTombstoneCause, ProfileHostBackupHeadAnchor,
+        ProfileHostBackupHeadAnchorBody, ProviderHostActivation, ProviderReservationAuthorization,
+        RecoveryTransitionV2, RecoveryTransitionV2Body, ReservationKind, RetirementClaimState,
+        RetirementIdInput,
     };
     use did_sdk::keyvault_core::crypto::ed25519::sign_with_seed;
     use did_sdk::person_control::{
-        InitialRegistrationBody, PersonActiveHost, PersonControlState, PersonDeletion,
-        PersonDeletionBody, PersonDeletionReceipt,
+        AttestedPersonControlState, BackupHead, InitialRegistrationBody,
+        PERSON_CONTROL_STATE_ATTESTATION_DOMAIN, PersonActiveHost, PersonControlState,
+        PersonDeletion, PersonDeletionBody, PersonDeletionReceipt,
     };
     use serde_json::{Value, json};
     use wiremock::matchers::{method, path, query_param, query_param_is_missing};
@@ -2271,6 +2418,91 @@ mod tests {
         let (proof, payload) = verified.into_parts();
         assert_eq!(&proof, expected_proof);
         assert_eq!(&payload, expected_payload);
+    }
+
+    fn backup_set_id(character: char) -> String {
+        character.to_string().repeat(43)
+    }
+
+    fn backup_anchor(
+        f: &EnrollmentFixture,
+        backup_set_id: &str,
+        revision: u64,
+        digest_value: &str,
+        nonce_value: &str,
+        issued_at: u64,
+    ) -> ProfileHostBackupHeadAnchor {
+        ProfileHostBackupHeadAnchor::sign(
+            ProfileHostBackupHeadAnchorBody {
+                person_id: f.body.person_id.clone(),
+                backup_set_id: backup_set_id.to_string(),
+                revision,
+                digest: digest_value.to_string(),
+                nonce: nonce_value.to_string(),
+                issued_at,
+            },
+            &s(HOST),
+        )
+        .unwrap()
+    }
+
+    fn backup_pcs(
+        f: &EnrollmentFixture,
+        backup_set_id: &str,
+        revision: u64,
+        digest_value: &str,
+        anchored_at: u64,
+    ) -> PersonControlState {
+        let mut state = PersonControlState::initial(&f.initial_registration.body).unwrap();
+        state.active_backup_set_id = Some(backup_set_id.to_string());
+        state.backup_head = Some(BackupHead {
+            revision,
+            digest: digest_value.to_string(),
+            anchored_at,
+        });
+        state
+    }
+
+    fn attested_pcs(
+        state: &PersonControlState,
+        nonce_value: &str,
+        attested_at: u64,
+        signer_seed: &[u8; 32],
+        domain: &str,
+    ) -> AttestedPersonControlState {
+        let state_json = serde_json::to_string(state).unwrap();
+        let input = format!("{domain}\n{nonce_value}\n{attested_at}\n{state_json}");
+        AttestedPersonControlState {
+            state_json,
+            proof: AnchorProof {
+                version: 1,
+                nonce: nonce_value.to_string(),
+                attested_at,
+                signer: host_id_from_key_seed(signer_seed),
+                signature: hex::encode(sign_with_seed(signer_seed, input.as_bytes())),
+            },
+        }
+    }
+
+    async fn mount_put_attested_pcs(
+        server: &MockServer,
+        path_value: String,
+        body: Value,
+        no_store: bool,
+    ) {
+        let response = if no_store {
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "no-store")
+                .set_body_json(body)
+        } else {
+            ResponseTemplate::new(200).set_body_json(body)
+        };
+        Mock::given(method("PUT"))
+            .and(path(path_value))
+            .and(query_param_is_missing("nonce"))
+            .respond_with(response)
+            .mount(server)
+            .await;
     }
 
     #[test]
@@ -3888,5 +4120,433 @@ mod tests {
             .await
             .unwrap();
         assert_verified_envelope(verified, &fixture.payload, &proof);
+    }
+
+    #[test]
+    fn timeout_constructor_validates_bounds() {
+        let root = d(CHAIN);
+        let endpoint = "http://127.0.0.1:18090";
+        assert!(matches!(
+            ProfileHostClient::with_trust_roots_and_timeout(
+                endpoint,
+                [root.clone()],
+                Duration::ZERO
+            ),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+        assert!(
+            ProfileHostClient::with_trust_roots_and_timeout(
+                endpoint,
+                [root.clone()],
+                Duration::from_millis(1)
+            )
+            .is_ok()
+        );
+        assert!(
+            ProfileHostClient::with_trust_roots_and_timeout(
+                endpoint,
+                [root.clone()],
+                Duration::from_secs(300)
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            ProfileHostClient::with_trust_roots_and_timeout(
+                endpoint,
+                [root.clone()],
+                Duration::from_millis(300_001)
+            ),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+        assert!(matches!(
+            ProfileHostClient::with_trust_roots_and_timeout(
+                endpoint,
+                [root.clone()],
+                Duration::from_secs(301)
+            ),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+        assert!(
+            ProfileHostClient::with_trust_roots_and_timeout(
+                endpoint,
+                ["did:web:not-a-key"],
+                Duration::from_secs(1)
+            )
+            .is_err()
+        );
+        assert!(ProfileHostClient::new("https://example.invalid", root).is_ok());
+    }
+
+    #[tokio::test]
+    async fn configured_timeout_is_enforced() {
+        let f = enrollment_fixture();
+        let lifecycle = active_lifecycle(&f, 7, 8);
+        let nonce_value = nonce(0x81);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/hosts/{}/lifecycle-status", d(HOST))))
+            .and(query_param("nonce", nonce_value.clone()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Cache-Control", "no-store")
+                    .set_delay(Duration::from_secs(1))
+                    .set_body_json(proof_json(
+                        &lifecycle,
+                        HOST_LIFECYCLE_STATUS_PROOF_DOMAIN,
+                        &nonce_value,
+                        now_unix(),
+                    )),
+            )
+            .mount(&server)
+            .await;
+        let client = ProfileHostClient::with_trust_roots_and_timeout(
+            server.uri(),
+            [d(CHAIN)],
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        assert!(matches!(
+            client.host_lifecycle_status(&d(HOST), &nonce_value).await,
+            Err(ChainSdkError::NetworkError(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn anchor_profile_host_backup_head_verifies_and_returns_attested_receipt() {
+        let f = enrollment_fixture();
+        let now = now_unix();
+        let collection = backup_set_id('A');
+        let digest_value = digest(0x91);
+        let nonce_value = nonce(0x91);
+        let anchor = backup_anchor(&f, &collection, 2, &digest_value, &nonce_value, now);
+        anchor.validate().unwrap();
+        let state = backup_pcs(&f, &collection, 2, &digest_value, now.saturating_sub(5));
+        state.validate().unwrap();
+        anchor.verify_for_state(&state).unwrap();
+        let attested = attested_pcs(
+            &state,
+            &nonce_value,
+            now,
+            &s(CHAIN),
+            PERSON_CONTROL_STATE_ATTESTATION_DOMAIN,
+        );
+        verify_attested_person_control_state(&attested, &d(CHAIN), PERSON_ID, &nonce_value, now)
+            .unwrap();
+        let server = MockServer::start().await;
+        mount_put_attested_pcs(
+            &server,
+            format!("/backup-heads/{collection}"),
+            serde_json::to_value(&attested).unwrap(),
+            true,
+        )
+        .await;
+        let client = client_for(&server);
+        let fetched = client
+            .anchor_profile_host_backup_head(&anchor)
+            .await
+            .unwrap();
+        assert_eq!(fetched, attested);
+        assert_eq!(fetched.proof.nonce, nonce_value);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method.as_str(), "PUT");
+        assert_eq!(request.url.path(), format!("/backup-heads/{collection}"));
+        assert!(request.url.query().is_none());
+        let sent: ProfileHostBackupHeadAnchor = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(sent, anchor);
+    }
+
+    #[tokio::test]
+    async fn anchor_profile_host_backup_head_rejects_returned_head_and_collection_mismatch() {
+        let f = enrollment_fixture();
+        let now = now_unix();
+        let collection = backup_set_id('A');
+        let other_collection = backup_set_id('B');
+        let nonce_value = nonce(0x92);
+        let anchor = backup_anchor(&f, &collection, 2, &digest(0x91), &nonce_value, now);
+        let cases = vec![
+            (
+                "returned collection mismatch",
+                backup_pcs(
+                    &f,
+                    &other_collection,
+                    2,
+                    &digest(0x91),
+                    now.saturating_sub(5),
+                ),
+            ),
+            (
+                "returned revision mismatch",
+                backup_pcs(&f, &collection, 3, &digest(0x91), now.saturating_sub(5)),
+            ),
+            (
+                "returned digest mismatch",
+                backup_pcs(&f, &collection, 2, &digest(0x92), now.saturating_sub(5)),
+            ),
+        ];
+        for (label, state) in cases {
+            let attested = attested_pcs(
+                &state,
+                &nonce_value,
+                now,
+                &s(CHAIN),
+                PERSON_CONTROL_STATE_ATTESTATION_DOMAIN,
+            );
+            let server = MockServer::start().await;
+            mount_put_attested_pcs(
+                &server,
+                format!("/backup-heads/{collection}"),
+                serde_json::to_value(&attested).unwrap(),
+                true,
+            )
+            .await;
+            let client = client_for(&server);
+            let result = client.anchor_profile_host_backup_head(&anchor).await;
+            assert!(
+                matches!(result, Err(ChainSdkError::AttestationInvalid(_))),
+                "{label}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn anchor_profile_host_backup_head_rejects_bad_attested_state_proofs() {
+        let f = enrollment_fixture();
+        let now = now_unix();
+        let collection = backup_set_id('A');
+        let nonce_value = nonce(0x93);
+        let anchor = backup_anchor(&f, &collection, 2, &digest(0x91), &nonce_value, now);
+        let state = backup_pcs(&f, &collection, 2, &digest(0x91), now.saturating_sub(5));
+        let malformed_state_json = "not-json".to_string();
+        let malformed_input = format!(
+            "{PERSON_CONTROL_STATE_ATTESTATION_DOMAIN}\n{nonce_value}\n{now}\n{malformed_state_json}"
+        );
+        let malformed = AttestedPersonControlState {
+            state_json: malformed_state_json,
+            proof: AnchorProof {
+                version: 1,
+                nonce: nonce_value.clone(),
+                attested_at: now,
+                signer: d(CHAIN),
+                signature: hex::encode(sign_with_seed(&s(CHAIN), malformed_input.as_bytes())),
+            },
+        };
+        let cases = vec![
+            (
+                "wrong signer",
+                attested_pcs(
+                    &state,
+                    &nonce_value,
+                    now,
+                    &s(OTHER),
+                    PERSON_CONTROL_STATE_ATTESTATION_DOMAIN,
+                ),
+            ),
+            (
+                "wrong nonce",
+                attested_pcs(
+                    &state,
+                    &nonce(0x94),
+                    now,
+                    &s(CHAIN),
+                    PERSON_CONTROL_STATE_ATTESTATION_DOMAIN,
+                ),
+            ),
+            (
+                "stale proof",
+                attested_pcs(
+                    &state,
+                    &nonce_value,
+                    now.saturating_sub(1000),
+                    &s(CHAIN),
+                    PERSON_CONTROL_STATE_ATTESTATION_DOMAIN,
+                ),
+            ),
+            (
+                "future proof",
+                attested_pcs(
+                    &state,
+                    &nonce_value,
+                    now + 1000,
+                    &s(CHAIN),
+                    PERSON_CONTROL_STATE_ATTESTATION_DOMAIN,
+                ),
+            ),
+            (
+                "wrong proof domain",
+                attested_pcs(
+                    &state,
+                    &nonce_value,
+                    now,
+                    &s(CHAIN),
+                    "aimail.person-control.state.attestation.v2",
+                ),
+            ),
+            ("malformed state", malformed),
+        ];
+        for (label, attested) in cases {
+            let server = MockServer::start().await;
+            mount_put_attested_pcs(
+                &server,
+                format!("/backup-heads/{collection}"),
+                serde_json::to_value(&attested).unwrap(),
+                true,
+            )
+            .await;
+            let client = client_for(&server);
+            let result = client.anchor_profile_host_backup_head(&anchor).await;
+            assert!(
+                matches!(result, Err(ChainSdkError::AttestationInvalid(_))),
+                "{label}: {result:?}"
+            );
+        }
+
+        let wrong_host_anchor =
+            ProfileHostBackupHeadAnchor::sign(anchor.body.clone(), &s(OTHER)).unwrap();
+        let attested = attested_pcs(
+            &state,
+            &nonce_value,
+            now,
+            &s(CHAIN),
+            PERSON_CONTROL_STATE_ATTESTATION_DOMAIN,
+        );
+        let server = MockServer::start().await;
+        mount_put_attested_pcs(
+            &server,
+            format!("/backup-heads/{collection}"),
+            serde_json::to_value(&attested).unwrap(),
+            true,
+        )
+        .await;
+        let client = client_for(&server);
+        assert!(matches!(
+            client
+                .anchor_profile_host_backup_head(&wrong_host_anchor)
+                .await,
+            Err(ChainSdkError::AttestationInvalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn anchor_profile_host_backup_head_rejects_http_errors_redirects_and_missing_no_store() {
+        let f = enrollment_fixture();
+        let now = now_unix();
+        let collection = backup_set_id('A');
+        let nonce_value = nonce(0x95);
+        let anchor = backup_anchor(&f, &collection, 2, &digest(0x91), &nonce_value, now);
+        let state = backup_pcs(&f, &collection, 2, &digest(0x91), now.saturating_sub(5));
+        let attested = attested_pcs(
+            &state,
+            &nonce_value,
+            now,
+            &s(CHAIN),
+            PERSON_CONTROL_STATE_ATTESTATION_DOMAIN,
+        );
+        let path_value = format!("/backup-heads/{collection}");
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path(path_value.clone()))
+            .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+                "code": "BACKUP_HEAD_NONCE_REUSED",
+                "message": "nonce was consumed by a different signed anchor"
+            })))
+            .mount(&server)
+            .await;
+        let client = client_for(&server);
+        match client.anchor_profile_host_backup_head(&anchor).await {
+            Err(ChainSdkError::ProfileHostRejected {
+                status,
+                code,
+                message,
+            }) => {
+                assert_eq!(status, 409);
+                assert_eq!(code, "BACKUP_HEAD_NONCE_REUSED");
+                assert!(message.contains("nonce was consumed"));
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let target = MockServer::start().await;
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path(path_value.clone()))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/redirected", target.uri())),
+            )
+            .mount(&server)
+            .await;
+        let client = client_for(&server);
+        match client.anchor_profile_host_backup_head(&anchor).await {
+            Err(ChainSdkError::ProfileHostRejected { status, code, .. }) => {
+                assert_eq!(status, 302);
+                assert_eq!(code, "UNEXPECTED_REDIRECT");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+        assert!(target.received_requests().await.unwrap().is_empty());
+
+        let server = MockServer::start().await;
+        mount_put_attested_pcs(
+            &server,
+            path_value.clone(),
+            serde_json::to_value(&attested).unwrap(),
+            false,
+        )
+        .await;
+        let client = client_for(&server);
+        assert!(matches!(
+            client.anchor_profile_host_backup_head(&anchor).await,
+            Err(ChainSdkError::AttestationInvalid(_))
+        ));
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path(path_value))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Cache-Control", "no-store")
+                    .set_body_string("not-json"),
+            )
+            .mount(&server)
+            .await;
+        let client = client_for(&server);
+        assert!(matches!(
+            client.anchor_profile_host_backup_head(&anchor).await,
+            Err(ChainSdkError::AttestationInvalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn anchor_profile_host_backup_head_validates_body_before_transport() {
+        let f = enrollment_fixture();
+        let now = now_unix();
+        let valid_body =
+            backup_anchor(&f, &backup_set_id('A'), 1, &digest(0x91), &nonce(0x96), now).body;
+        let mut invalid_nonce_body = valid_body.clone();
+        invalid_nonce_body.nonce = "ab".repeat(16);
+        let invalid_nonce = ProfileHostBackupHeadAnchor {
+            body: invalid_nonce_body,
+            host_signature: "00".repeat(64),
+        };
+        let mut zero_issued_body = valid_body;
+        zero_issued_body.issued_at = 0;
+        let zero_issued = ProfileHostBackupHeadAnchor {
+            body: zero_issued_body,
+            host_signature: "00".repeat(64),
+        };
+        let server = MockServer::start().await;
+        let client = client_for(&server);
+        assert!(matches!(
+            client.anchor_profile_host_backup_head(&invalid_nonce).await,
+            Err(ChainSdkError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            client.anchor_profile_host_backup_head(&zero_issued).await,
+            Err(ChainSdkError::InvalidArgument(_))
+        ));
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }
