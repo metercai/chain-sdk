@@ -107,12 +107,35 @@ pub fn verify_attested_person_provider(
     expected_nonce: &str,
     trust_root: &str,
 ) -> Result<PersonProviderRecord, ChainSdkError> {
-    verify_record_proof(
+    verify_attested_person_provider_at(
+        attested,
+        expected_provider_id,
+        expected_nonce,
+        trust_root,
+        now_unix(),
+    )
+}
+
+/// Verify a Person Provider Registry record attestation at an explicit trusted clock.
+///
+/// This is [`verify_attested_person_provider`] with the freshness window evaluated
+/// against `now` (Unix seconds) instead of the process wall clock. The caller must
+/// supply a trusted time; the proof freshness check uses the same symmetric
+/// [`ATTESTATION_MAX_CLOCK_SKEW_SECS`] window.
+pub fn verify_attested_person_provider_at(
+    attested: &AttestedPersonProvider,
+    expected_provider_id: Option<&str>,
+    expected_nonce: &str,
+    trust_root: &str,
+    now: u64,
+) -> Result<PersonProviderRecord, ChainSdkError> {
+    verify_record_proof_at(
         "PersonProviderAttestation-v1",
         &attested.provider_json,
         &attested.proof,
         expected_nonce,
         trust_root,
+        now,
     )?;
     let record: PersonProviderRecord = serde_json::from_str(&attested.provider_json)
         .map_err(|error| ChainSdkError::AttestationInvalid(format!("provider_json: {error}")))?;
@@ -193,6 +216,24 @@ pub(crate) fn verify_record_proof(
     expected_nonce: &str,
     trust_root: &str,
 ) -> Result<(), ChainSdkError> {
+    verify_record_proof_at(
+        domain,
+        record_json,
+        proof,
+        expected_nonce,
+        trust_root,
+        now_unix(),
+    )
+}
+
+pub(crate) fn verify_record_proof_at(
+    domain: &str,
+    record_json: &str,
+    proof: &crate::AnchorProof,
+    expected_nonce: &str,
+    trust_root: &str,
+    now: u64,
+) -> Result<(), ChainSdkError> {
     if proof.version != 1 {
         return Err(ChainSdkError::AttestationInvalid(format!(
             "unsupported attestation proof version {}",
@@ -209,7 +250,6 @@ pub(crate) fn verify_record_proof(
             "attestation signer does not match the pinned trust root".into(),
         ));
     }
-    let now = now_unix();
     if proof.attested_at > now.saturating_add(ATTESTATION_MAX_CLOCK_SKEW_SECS)
         || now
             > proof
@@ -251,6 +291,15 @@ pub(crate) fn fresh_attestation_nonce() -> Result<String, ChainSdkError> {
         ChainSdkError::ChainUnavailable(format!("verification nonce entropy: {error}"))
     })?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce_bytes))
+}
+
+/// Generate a fresh 64-character lowercase-hex attestation read nonce.
+pub(crate) fn fresh_hex_attestation_nonce() -> Result<String, ChainSdkError> {
+    let mut nonce_bytes = [0u8; 32];
+    getrandom::fill(&mut nonce_bytes).map_err(|error| {
+        ChainSdkError::ChainUnavailable(format!("verification nonce entropy: {error}"))
+    })?;
+    Ok(hex::encode(nonce_bytes))
 }
 
 pub(crate) fn map_anchor_verification_error(error: AnchorVerificationError) -> ChainSdkError {

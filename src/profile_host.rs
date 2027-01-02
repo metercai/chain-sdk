@@ -263,7 +263,7 @@ impl ProfileHostTransportConfig {
         Ok(client)
     }
 
-    fn build_strict_transport(
+    pub(crate) fn build_strict_transport(
         &self,
         endpoint: &str,
     ) -> Result<(reqwest::Client, ProfileHostTransportInfo), ChainSdkError> {
@@ -1757,7 +1757,7 @@ async fn decode_proof_response(
     })
 }
 
-async fn read_bounded_body(
+pub(crate) async fn read_bounded_body(
     mut response: reqwest::Response,
     context: &str,
 ) -> Result<Vec<u8>, ChainSdkError> {
@@ -1792,7 +1792,7 @@ struct ChainOwnerErrorEnvelope {
     message: String,
 }
 
-fn has_no_store_cache_control(headers: &reqwest::header::HeaderMap) -> bool {
+pub(crate) fn has_no_store_cache_control(headers: &reqwest::header::HeaderMap) -> bool {
     headers
         .get_all(reqwest::header::CACHE_CONTROL)
         .iter()
@@ -1801,7 +1801,11 @@ fn has_no_store_cache_control(headers: &reqwest::header::HeaderMap) -> bool {
         .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"))
 }
 
-fn chain_owner_rejection(status: reqwest::StatusCode, body: &[u8], context: &str) -> ChainSdkError {
+pub(crate) fn chain_owner_rejection(
+    status: reqwest::StatusCode,
+    body: &[u8],
+    context: &str,
+) -> ChainSdkError {
     let status_code = status.as_u16();
     if status.is_redirection() {
         return ChainSdkError::ProfileHostRejected {
@@ -1851,7 +1855,11 @@ fn validate_lower_hex(field: &str, value: &str, expected_len: usize) -> Result<(
     Ok(())
 }
 
-fn validate_nonce(field: &str, nonce: &str, expected_len: usize) -> Result<(), ChainSdkError> {
+pub(crate) fn validate_nonce(
+    field: &str,
+    nonce: &str,
+    expected_len: usize,
+) -> Result<(), ChainSdkError> {
     validate_lower_hex(field, nonce, expected_len)
 }
 

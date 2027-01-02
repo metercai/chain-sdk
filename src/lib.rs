@@ -35,6 +35,7 @@
 pub mod attestation;
 mod canonical;
 pub mod centralized;
+pub mod chain_owner_reads;
 pub mod config;
 pub mod did;
 mod did_adapter;
@@ -60,11 +61,14 @@ use async_trait::async_trait;
 
 pub use attestation::{
     ATTESTATION_MAX_CLOCK_SKEW_SECS, verify_attested_participant, verify_attested_person_provider,
-    verify_attested_person_provider_list, verify_attested_service,
-    verify_attested_service_host_binding,
+    verify_attested_person_provider_at, verify_attested_person_provider_list,
+    verify_attested_service, verify_attested_service_host_binding,
 };
 pub use canonical::canonical_json;
 pub use centralized::CentralizedChainSdk;
+pub use chain_owner_reads::{
+    ChainOwnerSignedReadClient, VerifiedAnchorAttestation, VerifiedPersonProviderAttestation,
+};
 pub use config::{
     Capabilities, ChainSdkConfig, ChainSdkMode, ConfigOverrides, DidConfig, KeyVaultConfig,
     KeyVaultKeys, MockConfig, ParticipantConfig, SdkRole, build_centralized_chain_sdk,
