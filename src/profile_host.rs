@@ -14,7 +14,14 @@
 //! Methods whose names end in `_envelope` verify and return a [`VerifiedHostProof`] containing
 //! both the exact signed `HostProof` returned by chain-owner and the decoded endpoint payload.
 //! The corresponding method without that suffix returns only the decoded payload.
+//!
+//! Production services must construct clients with [`ProfileHostClient::with_pinned_transport`].
+//! That constructor requires explicitly pinned TLS roots for HTTPS or an authenticated literal
+//! loopback HTTP endpoint, never falls back to system TLS roots, and keeps redirects disabled.
+//! [`ProfileHostClient::new`], [`ProfileHostClient::with_trust_roots`] and
+//! [`ProfileHostClient::with_trust_roots_and_timeout`] remain available for development and tests.
 
+use std::fmt;
 use std::net::IpAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,6 +43,9 @@ use did_sdk::person_control::{
     verify_attested_person_control_state, verify_object_signature,
 };
 use reqwest::Url;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use secrecy::zeroize::Zeroize;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
 use crate::ChainSdkError;
@@ -69,12 +79,300 @@ impl<T> VerifiedHostProof<T> {
     }
 }
 
+/// Effective transport security selected by [`ProfileHostClient::with_pinned_transport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileHostTransportMode {
+    /// HTTPS with only explicitly pinned TLS roots and normal hostname validation.
+    HttpsPinnedRoots,
+    /// HTTP on a literal loopback address with a non-empty authentication header.
+    LoopbackAuthenticated,
+}
+
+/// Non-secret summary of a validated strict Profile Host transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileHostTransportInfo {
+    /// Selected strict transport mode.
+    pub mode: ProfileHostTransportMode,
+    /// Per-request timeout.
+    pub timeout: Duration,
+    /// Number of TLS root certificates parsed from the pinned PEM/DER inputs.
+    pub pinned_tls_roots: usize,
+    /// Header name used for loopback authentication, if configured.
+    pub loopback_auth_header: Option<String>,
+}
+
+/// A TLS root certificate pinned for the strict Profile Host transport.
+///
+/// PEM input may contain one certificate or a bundle. System and webpki root stores are disabled
+/// by [`ProfileHostClient::with_pinned_transport`]; only these certificates are trusted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileHostTlsRoot {
+    /// PEM-encoded X.509 certificate or certificate bundle.
+    Pem(Vec<u8>),
+    /// DER-encoded X.509 certificate.
+    Der(Vec<u8>),
+}
+
+impl ProfileHostTlsRoot {
+    /// Build a pinned TLS root from PEM bytes.
+    #[must_use]
+    pub fn pem(pem: impl Into<Vec<u8>>) -> Self {
+        Self::Pem(pem.into())
+    }
+
+    /// Build a pinned TLS root from DER bytes.
+    #[must_use]
+    pub fn der(der: impl Into<Vec<u8>>) -> Self {
+        Self::Der(der.into())
+    }
+}
+
+/// Authentication header for the strict loopback HTTP transport.
+///
+/// Secret values are held in zeroizing [`SecretString`]s and redacted from `Debug` output.
+#[derive(Clone)]
+pub enum ProfileHostLoopbackAuth {
+    /// Sends `Authorization: Bearer <token>`.
+    BearerToken(SecretString),
+    /// Sends a deployment-selected HTTP header.
+    DeploymentHeader {
+        /// HTTP header name.
+        name: String,
+        /// Header value; held in a zeroizing secret.
+        value: SecretString,
+    },
+}
+
+impl ProfileHostLoopbackAuth {
+    /// Build a bearer-token loopback authentication header.
+    #[must_use]
+    pub fn bearer(token: impl Into<String>) -> Self {
+        Self::BearerToken(SecretString::from(token.into()))
+    }
+
+    /// Build a deployment-header loopback authentication header.
+    #[must_use]
+    pub fn deployment_header(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self::DeploymentHeader {
+            name: name.into(),
+            value: SecretString::from(value.into()),
+        }
+    }
+}
+
+impl fmt::Debug for ProfileHostLoopbackAuth {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BearerToken(_) => formatter
+                .debug_struct("ProfileHostLoopbackAuth")
+                .field("kind", &"bearer_token")
+                .field("value", &"[REDACTED]")
+                .finish(),
+            Self::DeploymentHeader { name, .. } => formatter
+                .debug_struct("ProfileHostLoopbackAuth")
+                .field("kind", &"deployment_header")
+                .field("name", name)
+                .field("value", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+/// Strict transport configuration for [`ProfileHostClient::with_pinned_transport`].
+///
+/// HTTPS requires at least one explicitly pinned TLS root and never uses the system/webpki root
+/// store. HTTP is accepted only for literal loopback addresses and requires a non-empty
+/// [`ProfileHostLoopbackAuth`]. Timeout bounds are 1 millisecond through 300 seconds inclusive.
+#[derive(Clone)]
+pub struct ProfileHostTransportConfig {
+    timeout: Duration,
+    tls_roots: Vec<ProfileHostTlsRoot>,
+    loopback_auth: Option<ProfileHostLoopbackAuth>,
+}
+
+impl ProfileHostTransportConfig {
+    /// Start a strict transport configuration with a bounded per-request timeout.
+    #[must_use]
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            tls_roots: Vec::new(),
+            loopback_auth: None,
+        }
+    }
+
+    /// Add a pinned TLS root (PEM bundle or DER certificate).
+    #[must_use]
+    pub fn with_tls_root(mut self, root: ProfileHostTlsRoot) -> Self {
+        self.tls_roots.push(root);
+        self
+    }
+
+    /// Add a pinned PEM TLS root certificate or bundle.
+    #[must_use]
+    pub fn with_tls_root_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
+        self.tls_roots.push(ProfileHostTlsRoot::Pem(pem.into()));
+        self
+    }
+
+    /// Add a pinned DER TLS root certificate.
+    #[must_use]
+    pub fn with_tls_root_der(mut self, der: impl Into<Vec<u8>>) -> Self {
+        self.tls_roots.push(ProfileHostTlsRoot::Der(der.into()));
+        self
+    }
+
+    /// Configure loopback authentication, required for strict HTTP loopback endpoints.
+    #[must_use]
+    pub fn with_loopback_auth(mut self, auth: ProfileHostLoopbackAuth) -> Self {
+        self.loopback_auth = Some(auth);
+        self
+    }
+
+    /// Validate this configuration for `endpoint` and return its non-secret transport summary.
+    ///
+    /// This checks endpoint strictness, timeout bounds, certificate parsing and authentication
+    /// header validity without retaining a client.
+    pub fn validate_for_endpoint(
+        &self,
+        endpoint: &str,
+    ) -> Result<ProfileHostTransportInfo, ChainSdkError> {
+        let endpoint = endpoint.trim_end_matches('/');
+        let (_, info) = self.build_strict_transport(endpoint)?;
+        Ok(info)
+    }
+
+    fn build_strict_transport(
+        &self,
+        endpoint: &str,
+    ) -> Result<(reqwest::Client, ProfileHostTransportInfo), ChainSdkError> {
+        validate_timeout(self.timeout)?;
+        validate_endpoint(endpoint)?;
+        let url = Url::parse(endpoint).map_err(|error| {
+            ChainSdkError::ConfigError(format!("invalid Profile Host endpoint: {error}"))
+        })?;
+        let certificates = self.pinned_tls_certificates()?;
+        let auth = build_loopback_auth_header(self.loopback_auth.as_ref())?;
+        let mode = match url.scheme() {
+            "https" => {
+                if certificates.is_empty() {
+                    return Err(ChainSdkError::ConfigError(
+                        "Profile Host strict HTTPS transport requires at least one explicitly pinned TLS root certificate"
+                            .into(),
+                    ));
+                }
+                ProfileHostTransportMode::HttpsPinnedRoots
+            }
+            "http" => {
+                if !is_literal_loopback_url(&url) {
+                    return Err(ChainSdkError::ConfigError(
+                        "Profile Host strict HTTP transport is allowed only for a literal loopback address"
+                            .into(),
+                    ));
+                }
+                if auth.is_none() {
+                    return Err(ChainSdkError::ConfigError(
+                        "Profile Host strict loopback HTTP transport requires a non-empty loopback authentication header"
+                            .into(),
+                    ));
+                }
+                ProfileHostTransportMode::LoopbackAuthenticated
+            }
+            other => {
+                return Err(ChainSdkError::ConfigError(format!(
+                    "Profile Host endpoint scheme must be http or https, got {other}"
+                )));
+            }
+        };
+        let pinned_tls_roots = certificates.len();
+        let loopback_auth_header = auth.as_ref().map(|(name, _)| name.as_str().to_string());
+        let mut builder = reqwest::Client::builder()
+            .timeout(self.timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .tls_built_in_root_certs(false)
+            .https_only(mode == ProfileHostTransportMode::HttpsPinnedRoots);
+        for certificate in certificates {
+            builder = builder.add_root_certificate(certificate);
+        }
+        if let Some((name, value)) = auth {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, value);
+            builder = builder.default_headers(headers);
+        }
+        let http = builder.build().map_err(|error| {
+            ChainSdkError::ConfigError(format!(
+                "build Profile Host pinned transport client: {error}"
+            ))
+        })?;
+        Ok((
+            http,
+            ProfileHostTransportInfo {
+                mode,
+                timeout: self.timeout,
+                pinned_tls_roots,
+                loopback_auth_header,
+            },
+        ))
+    }
+
+    fn pinned_tls_certificates(&self) -> Result<Vec<reqwest::Certificate>, ChainSdkError> {
+        let mut certificates = Vec::new();
+        for root in &self.tls_roots {
+            match root {
+                ProfileHostTlsRoot::Pem(pem) => {
+                    if pem.is_empty() {
+                        return Err(ChainSdkError::ConfigError(
+                            "Profile Host pinned TLS root PEM must not be empty".into(),
+                        ));
+                    }
+                    let parsed = reqwest::Certificate::from_pem_bundle(pem).map_err(|_| {
+                        ChainSdkError::ConfigError(
+                            "Profile Host pinned TLS root is not valid PEM".into(),
+                        )
+                    })?;
+                    if parsed.is_empty() {
+                        return Err(ChainSdkError::ConfigError(
+                            "Profile Host pinned TLS root PEM contains no certificates".into(),
+                        ));
+                    }
+                    certificates.extend(parsed);
+                }
+                ProfileHostTlsRoot::Der(der) => {
+                    if der.is_empty() {
+                        return Err(ChainSdkError::ConfigError(
+                            "Profile Host pinned TLS root DER must not be empty".into(),
+                        ));
+                    }
+                    certificates.push(reqwest::Certificate::from_der(der).map_err(|_| {
+                        ChainSdkError::ConfigError(
+                            "Profile Host pinned TLS root is not valid DER".into(),
+                        )
+                    })?);
+                }
+            }
+        }
+        Ok(certificates)
+    }
+}
+
+impl fmt::Debug for ProfileHostTransportConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProfileHostTransportConfig")
+            .field("timeout", &self.timeout)
+            .field("tls_root_count", &self.tls_roots.len())
+            .field("loopback_auth", &self.loopback_auth)
+            .finish()
+    }
+}
+
 /// chain-owner HTTP client bound to a pinned set of chain-owner attestation trust roots.
 #[derive(Clone)]
 pub struct ProfileHostClient {
     endpoint: String,
     trust_roots: Vec<String>,
     http: reqwest::Client,
+    strict_transport: Option<ProfileHostTransportInfo>,
 }
 
 impl ProfileHostClient {
@@ -82,6 +380,10 @@ impl ProfileHostClient {
     ///
     /// The trust root must come from trusted configuration/distribution. It is never read from a
     /// response, QR code or request body. The endpoint must use HTTPS, or HTTP only on loopback.
+    ///
+    /// This is the development/test-compatible constructor: it accepts public-CA HTTPS and
+    /// unauthenticated loopback HTTP. Production services MUST use
+    /// [`Self::with_pinned_transport`].
     pub fn new(
         endpoint: impl Into<String>,
         trust_root: impl Into<String>,
@@ -93,7 +395,9 @@ impl ProfileHostClient {
     ///
     /// The set comes from trusted configuration/distribution and is never read from a response,
     /// QR code or request body. Each response proof signer must be one of these roots and verify
-    /// under that root. Requests use the default 10-second timeout.
+    /// under that root. Requests use the default 10-second timeout. This is the
+    /// development/test-compatible constructor; production services MUST use
+    /// [`Self::with_pinned_transport`].
     pub fn with_trust_roots<I, S>(
         endpoint: impl Into<String>,
         trust_roots: I,
@@ -114,7 +418,8 @@ impl ProfileHostClient {
     /// The timeout applies to each HTTP request (connect/read/total) and must be between 1
     /// millisecond and 300 seconds inclusive. Redirects remain disabled. The trust roots come from
     /// trusted configuration/distribution and are never read from a response, QR code or request
-    /// body.
+    /// body. This is the development/test-compatible constructor; production services MUST use
+    /// [`Self::with_pinned_transport`].
     pub fn with_trust_roots_and_timeout<I, S>(
         endpoint: impl Into<String>,
         trust_roots: I,
@@ -124,30 +429,8 @@ impl ProfileHostClient {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        if timeout < MIN_TIMEOUT || timeout > MAX_TIMEOUT {
-            return Err(ChainSdkError::ConfigError(format!(
-                "Profile Host request timeout must be between {}ms and {}s inclusive",
-                MIN_TIMEOUT.as_millis(),
-                MAX_TIMEOUT.as_secs()
-            )));
-        }
-        let mut pinned = Vec::new();
-        for trust_root in trust_roots {
-            let trust_root = trust_root.into();
-            decode_did_key_pubkey(&trust_root).map_err(|_| {
-                ChainSdkError::ConfigError(
-                    "Profile Host trust root must be an Ed25519 did:key".into(),
-                )
-            })?;
-            if !pinned.contains(&trust_root) {
-                pinned.push(trust_root);
-            }
-        }
-        if pinned.is_empty() {
-            return Err(ChainSdkError::ConfigError(
-                "Profile Host client requires at least one pinned trust root".into(),
-            ));
-        }
+        validate_timeout(timeout)?;
+        let pinned = pin_trust_roots(trust_roots)?;
         let endpoint = endpoint.into();
         let endpoint = endpoint.trim_end_matches('/');
         validate_endpoint(endpoint)?;
@@ -162,6 +445,36 @@ impl ProfileHostClient {
             endpoint: endpoint.to_string(),
             trust_roots: pinned,
             http,
+            strict_transport: None,
+        })
+    }
+
+    /// Build a production client with explicitly pinned transport security and HostProof roots.
+    ///
+    /// The endpoint must be HTTPS with at least one pinned TLS root from `config` (no system or
+    /// webpki root fallback; normal hostname validation remains enabled), or a literal loopback
+    /// HTTP address with a non-empty loopback authentication header from `config`. Userinfo,
+    /// query and fragment are rejected; redirects remain disabled and response bodies remain
+    /// bounded. `hostproof_trust_roots` are the pinned Ed25519 chain-owner attestation signer
+    /// DIDs used for all existing HostProof verification.
+    pub fn with_pinned_transport<I, S>(
+        endpoint: impl Into<String>,
+        hostproof_trust_roots: I,
+        config: ProfileHostTransportConfig,
+    ) -> Result<Self, ChainSdkError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let pinned = pin_trust_roots(hostproof_trust_roots)?;
+        let endpoint = endpoint.into();
+        let endpoint = endpoint.trim_end_matches('/');
+        let (http, transport) = config.build_strict_transport(endpoint)?;
+        Ok(Self {
+            endpoint: endpoint.to_string(),
+            trust_roots: pinned,
+            http,
+            strict_transport: Some(transport),
         })
     }
 
@@ -169,6 +482,26 @@ impl ProfileHostClient {
     #[must_use]
     pub fn trusted_roots(&self) -> &[String] {
         &self.trust_roots
+    }
+
+    /// Return the validated strict transport boundary, if this client was built with
+    /// [`Self::with_pinned_transport`].
+    #[must_use]
+    pub fn pinned_transport_info(&self) -> Option<&ProfileHostTransportInfo> {
+        self.strict_transport.as_ref()
+    }
+
+    /// Validate that this client was built with the strict pinned transport constructor.
+    ///
+    /// Clients built with the development/test-compatible constructors return a configuration
+    /// error. Production services should assert this at startup and fail closed when it errors.
+    pub fn validate_pinned_transport(&self) -> Result<ProfileHostTransportInfo, ChainSdkError> {
+        self.strict_transport.clone().ok_or_else(|| {
+            ChainSdkError::ConfigError(
+                "ProfileHostClient was built with a development/test constructor; production services must use ProfileHostClient::with_pinned_transport"
+                    .into(),
+            )
+        })
     }
 
     fn trusted_attestation_root(&self, signer: &str) -> Result<&str, ChainSdkError> {
@@ -1288,6 +1621,105 @@ fn validate_endpoint(endpoint: &str) -> Result<(), ChainSdkError> {
     }
 }
 
+fn validate_timeout(timeout: Duration) -> Result<(), ChainSdkError> {
+    if timeout < MIN_TIMEOUT || timeout > MAX_TIMEOUT {
+        return Err(ChainSdkError::ConfigError(format!(
+            "Profile Host request timeout must be between {}ms and {}s inclusive",
+            MIN_TIMEOUT.as_millis(),
+            MAX_TIMEOUT.as_secs()
+        )));
+    }
+    Ok(())
+}
+
+fn pin_trust_roots<I, S>(trust_roots: I) -> Result<Vec<String>, ChainSdkError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut pinned = Vec::new();
+    for trust_root in trust_roots {
+        let trust_root = trust_root.into();
+        decode_did_key_pubkey(&trust_root).map_err(|_| {
+            ChainSdkError::ConfigError("Profile Host trust root must be an Ed25519 did:key".into())
+        })?;
+        if !pinned.contains(&trust_root) {
+            pinned.push(trust_root);
+        }
+    }
+    if pinned.is_empty() {
+        return Err(ChainSdkError::ConfigError(
+            "Profile Host client requires at least one pinned trust root".into(),
+        ));
+    }
+    Ok(pinned)
+}
+
+fn is_literal_loopback_url(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.parse::<IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
+}
+
+fn build_loopback_auth_header(
+    auth: Option<&ProfileHostLoopbackAuth>,
+) -> Result<Option<(HeaderName, HeaderValue)>, ChainSdkError> {
+    let Some(auth) = auth else {
+        return Ok(None);
+    };
+    match auth {
+        ProfileHostLoopbackAuth::BearerToken(token) => {
+            let secret = token.expose_secret();
+            if secret.trim().is_empty() {
+                return Err(ChainSdkError::ConfigError(
+                    "Profile Host loopback bearer token must not be empty".into(),
+                ));
+            }
+            if secret
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+            {
+                return Err(ChainSdkError::ConfigError(
+                    "Profile Host loopback bearer token must not contain whitespace or control characters"
+                        .into(),
+                ));
+            }
+            let mut header_value = String::with_capacity("Bearer ".len() + secret.len());
+            header_value.push_str("Bearer ");
+            header_value.push_str(secret);
+            let parsed = HeaderValue::from_str(&header_value);
+            header_value.zeroize();
+            let parsed = parsed.map_err(|_| {
+                ChainSdkError::ConfigError(
+                    "Profile Host loopback bearer token is not a valid HTTP header value".into(),
+                )
+            })?;
+            Ok(Some((HeaderName::from_static("authorization"), parsed)))
+        }
+        ProfileHostLoopbackAuth::DeploymentHeader { name, value } => {
+            let secret = value.expose_secret();
+            if secret.trim().is_empty() {
+                return Err(ChainSdkError::ConfigError(
+                    "Profile Host loopback deployment header value must not be empty".into(),
+                ));
+            }
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                ChainSdkError::ConfigError(
+                    "Profile Host loopback deployment header name is invalid".into(),
+                )
+            })?;
+            let header_value = HeaderValue::from_str(secret).map_err(|_| {
+                ChainSdkError::ConfigError(
+                    "Profile Host loopback deployment header value is not a valid HTTP header value"
+                        .into(),
+                )
+            })?;
+            Ok(Some((header_name, header_value)))
+        }
+    }
+}
+
 async fn decode_proof_response(
     response: reqwest::Response,
     context: &str,
@@ -1664,7 +2096,7 @@ mod tests {
         PersonDeletion, PersonDeletionBody, PersonDeletionReceipt,
     };
     use serde_json::{Value, json};
-    use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+    use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const CHAIN: u8 = 1;
@@ -1684,6 +2116,28 @@ mod tests {
     const PERSON_ID: &str = "person:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OTHER_PERSON_ID: &str = "person:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const NICKNAME: &str = "alice";
+    const TEST_TLS_ROOT_PEM: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIDTDCCAjSgAwIBAgIUV5u91Pox6XaknQZVpgf4IK0qsv8wDQYJKoZIhvcNAQEL\n",
+        "BQAwGzEZMBcGA1UEAwwQY2hhaW4tb3duZXIudGVzdDAeFw0yNzAxMDIwNDUyNDNa\n",
+        "Fw0zNjEyMzAwNDUyNDNaMBsxGTAXBgNVBAMMEGNoYWluLW93bmVyLnRlc3QwggEi\n",
+        "MA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCrUOdinD0FUaFQjkNcDbxLLSTf\n",
+        "/oscIUoIiB+vZYaekpaJe4wU4zDVlbMJp8DEV0CdqG9EJoBAzOIu7p3SVH4U+xMx\n",
+        "jbM8zWijEPqCx8QjDOyoK22DrBUlTGM8IOUYIIgaju6yR3/PtreebzSp15hoBjoM\n",
+        "z4ARPNQzoN1J7MzBhaoFd/v6lJiTmd/4MVvGfJDB8G6w2rahCwMd/pFMpZpn9tDU\n",
+        "+QaJ9flBXqFKej5ONt0Pq2hm6AwhkDoRAEaa6X0vCSOf3T7k4dehvsS3gTogC3hW\n",
+        "j6iRekDBNlhCX9yAFFXUnhl8o9XW5oR71lTzvuOabcPMiMfJ71V/KouJxW6/AgMB\n",
+        "AAGjgYcwgYQwHQYDVR0OBBYEFKXaJbiLpH1LKnaQyxJ1b0xhfpJ3MB8GA1UdIwQY\n",
+        "MBaAFKXaJbiLpH1LKnaQyxJ1b0xhfpJ3MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0P\n",
+        "AQH/BAQDAgEGMCEGA1UdEQQaMBiCEGNoYWluLW93bmVyLnRlc3SHBH8AAAEwDQYJ\n",
+        "KoZIhvcNAQELBQADggEBAKfWnA7dYIHfTA4T6bvoJEo5JOEyvAp1Nu1C7EaYoNFk\n",
+        "ou2TbtE5Nb8V83uJns8ppKdwbPQVzBt3pFjbr1sLYyzEGP/5XGNllJCB/vxPyqVf\n",
+        "ftHFdsRObal9l4lcVnbabBhX7nkvI4XzwRG7XOhwxCle20mn8HtvHrbWhdfTt08I\n",
+        "BMIFEHhgYSBfPeaTnSXoipYtJZGlSQTGuKr/Haeg6wfDTovexTH//W8SXD+U8fkG\n",
+        "BinZUbkasXPsBtNnKUMtLw69gBIfseRDFCeSELA/KpWjnTUeVvCpesH7f0xOgLpm\n",
+        "DKFuhQ2J+hqp70stbSADoy/VH21pSa3BS+3IorjPoKc=\n",
+        "-----END CERTIFICATE-----\n",
+    );
 
     fn s(tag: u8) -> [u8; 32] {
         [tag; 32]
@@ -1699,6 +2153,17 @@ mod tests {
 
     fn digest(tag: u8) -> String {
         format!("blake2b:{}", format!("{tag:02x}").repeat(32))
+    }
+
+    fn test_tls_root_der() -> Vec<u8> {
+        use base64::Engine as _;
+        let encoded: String = TEST_TLS_ROOT_PEM
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap()
     }
 
     fn client_for(server: &MockServer) -> ProfileHostClient {
@@ -4702,5 +5167,298 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fetched, payload);
+    }
+
+    #[test]
+    fn strict_transport_configuration_requires_pinned_or_authenticated_loopback() {
+        let roots = vec![d(CHAIN)];
+        let timeout = Duration::from_secs(5);
+        assert!(matches!(
+            ProfileHostClient::with_pinned_transport(
+                "https://chain-owner.example",
+                roots.clone(),
+                ProfileHostTransportConfig::new(timeout)
+            ),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+
+        let tls_config = ProfileHostTransportConfig::new(timeout)
+            .with_tls_root_pem(TEST_TLS_ROOT_PEM.as_bytes());
+        let tls_info = tls_config
+            .validate_for_endpoint("https://chain-owner.example")
+            .unwrap();
+        assert_eq!(tls_info.mode, ProfileHostTransportMode::HttpsPinnedRoots);
+        assert_eq!(tls_info.timeout, timeout);
+        assert_eq!(tls_info.pinned_tls_roots, 1);
+        assert!(tls_info.loopback_auth_header.is_none());
+        let pinned = ProfileHostClient::with_pinned_transport(
+            "https://chain-owner.example",
+            roots.clone(),
+            tls_config,
+        )
+        .unwrap();
+        let pinned_info = pinned.validate_pinned_transport().unwrap();
+        assert_eq!(&pinned_info, &tls_info);
+        assert_eq!(pinned.pinned_transport_info(), Some(&tls_info));
+
+        assert!(matches!(
+            ProfileHostClient::with_pinned_transport(
+                "http://127.0.0.1:18090",
+                roots.clone(),
+                ProfileHostTransportConfig::new(timeout)
+            ),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+        let bearer_config = ProfileHostTransportConfig::new(timeout)
+            .with_loopback_auth(ProfileHostLoopbackAuth::bearer("loopback-secret"));
+        let loopback = ProfileHostClient::with_pinned_transport(
+            "http://127.0.0.1:18090",
+            roots.clone(),
+            bearer_config.clone(),
+        )
+        .unwrap();
+        let loopback_info = loopback.validate_pinned_transport().unwrap();
+        assert_eq!(
+            loopback_info.mode,
+            ProfileHostTransportMode::LoopbackAuthenticated
+        );
+        assert_eq!(loopback_info.timeout, timeout);
+        assert_eq!(loopback_info.pinned_tls_roots, 0);
+        assert_eq!(
+            loopback_info.loopback_auth_header.as_deref(),
+            Some("authorization")
+        );
+
+        let deployment_config = ProfileHostTransportConfig::new(timeout).with_loopback_auth(
+            ProfileHostLoopbackAuth::deployment_header("x-chain-owner-auth", "deployment-secret"),
+        );
+        let deployment_info = deployment_config
+            .validate_for_endpoint("http://[::1]:18090")
+            .unwrap();
+        assert_eq!(
+            deployment_info.mode,
+            ProfileHostTransportMode::LoopbackAuthenticated
+        );
+        assert_eq!(
+            deployment_info.loopback_auth_header.as_deref(),
+            Some("x-chain-owner-auth")
+        );
+
+        assert!(matches!(
+            ProfileHostClient::with_pinned_transport(
+                "http://192.0.2.10:18090",
+                roots.clone(),
+                bearer_config.clone()
+            ),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+        assert!(matches!(
+            ProfileHostClient::with_pinned_transport(
+                "http://localhost:18090",
+                roots.clone(),
+                bearer_config
+            ),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+
+        let development = ProfileHostClient::new("http://127.0.0.1:18090", d(CHAIN)).unwrap();
+        assert!(development.pinned_transport_info().is_none());
+        assert!(matches!(
+            development.validate_pinned_transport(),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+        assert!(ProfileHostClient::new("https://example.invalid", d(CHAIN)).is_ok());
+    }
+
+    #[test]
+    fn strict_transport_config_rejects_invalid_certificates_timeouts_and_auth() {
+        let timeout = Duration::from_secs(5);
+        let bad_pem = ProfileHostTransportConfig::new(timeout)
+            .with_tls_root_pem(b"not a certificate".to_vec());
+        assert!(matches!(
+            bad_pem.validate_for_endpoint("https://chain-owner.example"),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+        let empty_pem =
+            ProfileHostTransportConfig::new(timeout).with_tls_root_pem(Vec::<u8>::new());
+        assert!(matches!(
+            empty_pem.validate_for_endpoint("https://chain-owner.example"),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+        let bad_der = ProfileHostTransportConfig::new(timeout).with_tls_root_der(vec![0u8; 32]);
+        assert!(
+            bad_der
+                .validate_for_endpoint("https://chain-owner.example")
+                .is_err()
+        );
+        let good_der =
+            ProfileHostTransportConfig::new(timeout).with_tls_root_der(test_tls_root_der());
+        assert_eq!(
+            good_der
+                .validate_for_endpoint("https://chain-owner.example")
+                .unwrap()
+                .pinned_tls_roots,
+            1
+        );
+
+        let zero_timeout = ProfileHostTransportConfig::new(Duration::ZERO)
+            .with_tls_root_pem(TEST_TLS_ROOT_PEM.as_bytes());
+        assert!(matches!(
+            zero_timeout.validate_for_endpoint("https://chain-owner.example"),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+        let above_timeout = ProfileHostTransportConfig::new(Duration::from_secs(301))
+            .with_tls_root_pem(TEST_TLS_ROOT_PEM.as_bytes());
+        assert!(matches!(
+            above_timeout.validate_for_endpoint("https://chain-owner.example"),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+        let max_timeout = ProfileHostTransportConfig::new(Duration::from_secs(300))
+            .with_tls_root_pem(TEST_TLS_ROOT_PEM.as_bytes());
+        assert!(
+            max_timeout
+                .validate_for_endpoint("https://chain-owner.example")
+                .is_ok()
+        );
+
+        let empty_bearer = ProfileHostTransportConfig::new(timeout)
+            .with_loopback_auth(ProfileHostLoopbackAuth::bearer(""));
+        assert!(
+            empty_bearer
+                .validate_for_endpoint("http://127.0.0.1:18090")
+                .is_err()
+        );
+        let bad_header_name = ProfileHostTransportConfig::new(timeout).with_loopback_auth(
+            ProfileHostLoopbackAuth::deployment_header("bad header", "value"),
+        );
+        assert!(
+            bad_header_name
+                .validate_for_endpoint("http://127.0.0.1:18090")
+                .is_err()
+        );
+        let empty_header_value = ProfileHostTransportConfig::new(timeout).with_loopback_auth(
+            ProfileHostLoopbackAuth::deployment_header("x-chain-owner-auth", "   "),
+        );
+        assert!(
+            empty_header_value
+                .validate_for_endpoint("http://127.0.0.1:18090")
+                .is_err()
+        );
+        let bad_header_value = ProfileHostTransportConfig::new(timeout).with_loopback_auth(
+            ProfileHostLoopbackAuth::deployment_header("x-chain-owner-auth", "bad\nvalue"),
+        );
+        assert!(
+            bad_header_value
+                .validate_for_endpoint("http://127.0.0.1:18090")
+                .is_err()
+        );
+
+        let loopback_config = ProfileHostTransportConfig::new(timeout)
+            .with_loopback_auth(ProfileHostLoopbackAuth::bearer("loopback-secret"));
+        for endpoint in [
+            "http://user:pass@127.0.0.1:18090",
+            "http://127.0.0.1:18090?x=1",
+            "http://127.0.0.1:18090#fragment",
+        ] {
+            assert!(loopback_config.validate_for_endpoint(endpoint).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_loopback_transport_injects_bearer_and_deployment_headers() {
+        let f = enrollment_fixture();
+        let lifecycle = active_lifecycle(&f, 7, 8);
+        let now = now_unix();
+        let path_value = format!("/hosts/{}/lifecycle-status", d(HOST));
+
+        let bearer_nonce = nonce(0xa1);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(path_value.clone()))
+            .and(query_param("nonce", bearer_nonce.clone()))
+            .and(header("authorization", "Bearer loopback-secret"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Cache-Control", "no-store")
+                    .set_body_json(proof_json(
+                        &lifecycle,
+                        HOST_LIFECYCLE_STATUS_PROOF_DOMAIN,
+                        &bearer_nonce,
+                        now,
+                    )),
+            )
+            .mount(&server)
+            .await;
+        let client = ProfileHostClient::with_pinned_transport(
+            server.uri(),
+            [d(CHAIN)],
+            ProfileHostTransportConfig::new(Duration::from_secs(5))
+                .with_loopback_auth(ProfileHostLoopbackAuth::bearer("loopback-secret")),
+        )
+        .unwrap();
+        let fetched = client
+            .host_lifecycle_status(&d(HOST), &bearer_nonce)
+            .await
+            .unwrap();
+        assert_eq!(fetched, lifecycle);
+
+        let deployment_nonce = nonce(0xa2);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(path_value))
+            .and(query_param("nonce", deployment_nonce.clone()))
+            .and(header("x-chain-owner-auth", "deployment-secret"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Cache-Control", "no-store")
+                    .set_body_json(proof_json(
+                        &lifecycle,
+                        HOST_LIFECYCLE_STATUS_PROOF_DOMAIN,
+                        &deployment_nonce,
+                        now,
+                    )),
+            )
+            .mount(&server)
+            .await;
+        let client = ProfileHostClient::with_pinned_transport(
+            server.uri(),
+            [d(CHAIN)],
+            ProfileHostTransportConfig::new(Duration::from_secs(5)).with_loopback_auth(
+                ProfileHostLoopbackAuth::deployment_header(
+                    "x-chain-owner-auth",
+                    "deployment-secret",
+                ),
+            ),
+        )
+        .unwrap();
+        let fetched = client
+            .host_lifecycle_status(&d(HOST), &deployment_nonce)
+            .await
+            .unwrap();
+        assert_eq!(fetched, lifecycle);
+    }
+
+    #[test]
+    fn loopback_auth_debug_output_is_redacted() {
+        let token = "super-secret-loopback-token";
+        let bearer_debug = format!("{:?}", ProfileHostLoopbackAuth::bearer(token));
+        assert!(!bearer_debug.contains(token));
+        assert!(bearer_debug.contains("[REDACTED]"));
+        let deployment_debug = format!(
+            "{:?}",
+            ProfileHostLoopbackAuth::deployment_header("x-chain-owner-auth", token)
+        );
+        assert!(!deployment_debug.contains(token));
+        assert!(deployment_debug.contains("x-chain-owner-auth"));
+        assert!(deployment_debug.contains("[REDACTED]"));
+        let config_debug = format!(
+            "{:?}",
+            ProfileHostTransportConfig::new(Duration::from_secs(5)).with_loopback_auth(
+                ProfileHostLoopbackAuth::deployment_header("x-chain-owner-auth", token)
+            )
+        );
+        assert!(!config_debug.contains(token));
+        assert!(config_debug.contains("x-chain-owner-auth"));
+        assert!(config_debug.contains("[REDACTED]"));
     }
 }
