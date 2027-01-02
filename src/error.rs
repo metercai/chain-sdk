@@ -89,6 +89,16 @@ pub enum ChainSdkError {
     /// chain-owner attestation 校验失败。
     #[error("Attestation invalid: {0}")]
     AttestationInvalid(String),
+    /// Profile Host chain-owner route rejected the operation with a stable status/code.
+    #[error("Profile Host chain-owner rejected {status} {code}: {message}")]
+    ProfileHostRejected {
+        /// HTTP status code returned by chain-owner.
+        status: u16,
+        /// Stable chain-owner error code, or a client marker for a redirect/non-JSON error.
+        code: String,
+        /// Human-readable diagnostic; informational only.
+        message: String,
+    },
     /// 配置错误。
     #[error("Configuration error: {0}")]
     ConfigError(String),

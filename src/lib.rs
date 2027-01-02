@@ -45,6 +45,7 @@ pub mod keys;
 pub mod mock;
 pub mod person_control;
 pub mod person_provider;
+pub mod profile_host;
 pub mod request_auth;
 mod request_policy;
 pub mod sd;
