@@ -183,6 +183,8 @@ impl fmt::Debug for ProfileHostLoopbackAuth {
 /// HTTPS requires at least one explicitly pinned TLS root and never uses the system/webpki root
 /// store. HTTP is accepted only for literal loopback addresses and requires a non-empty
 /// [`ProfileHostLoopbackAuth`]. Timeout bounds are 1 millisecond through 300 seconds inclusive.
+/// Custom signed readers can obtain the same strict `reqwest::Client` directly through
+/// [`Self::build_strict_reqwest_client`].
 #[derive(Clone)]
 pub struct ProfileHostTransportConfig {
     timeout: Duration,
@@ -240,6 +242,25 @@ impl ProfileHostTransportConfig {
         let endpoint = endpoint.trim_end_matches('/');
         let (_, info) = self.build_strict_transport(endpoint)?;
         Ok(info)
+    }
+
+    /// Build a strict `reqwest::Client` for `endpoint` with the same transport boundary as
+    /// [`ProfileHostClient::with_pinned_transport`].
+    ///
+    /// The returned client applies the HTTPS pinned-TLS-root/no-system-roots rule (with normal
+    /// hostname validation), the literal-loopback HTTP plus authentication-header rule, the
+    /// validated timeout, redirects disabled and the configured default authentication headers.
+    /// It does not install a response body size limit: callers using the raw client MUST enforce
+    /// their own bounded response bodies. The client holds the actual authentication header values
+    /// from this config; callers MUST NOT log, debug-print or otherwise expose those headers even
+    /// though this config's `Debug` output redacts them.
+    pub fn build_strict_reqwest_client(
+        &self,
+        endpoint: &str,
+    ) -> Result<reqwest::Client, ChainSdkError> {
+        let endpoint = endpoint.trim_end_matches('/');
+        let (client, _) = self.build_strict_transport(endpoint)?;
+        Ok(client)
     }
 
     fn build_strict_transport(
@@ -5460,5 +5481,103 @@ mod tests {
         assert!(!config_debug.contains(token));
         assert!(config_debug.contains("x-chain-owner-auth"));
         assert!(config_debug.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn strict_reqwest_client_builder_validates_and_injects_headers() {
+        let timeout = Duration::from_secs(5);
+        assert!(matches!(
+            ProfileHostTransportConfig::new(timeout)
+                .build_strict_reqwest_client("https://chain-owner.example"),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+        let tls_config = ProfileHostTransportConfig::new(timeout)
+            .with_tls_root_pem(TEST_TLS_ROOT_PEM.as_bytes());
+        assert!(
+            tls_config
+                .build_strict_reqwest_client("https://chain-owner.example")
+                .is_ok()
+        );
+        assert!(matches!(
+            ProfileHostTransportConfig::new(timeout)
+                .with_tls_root_pem(b"invalid pem".to_vec())
+                .build_strict_reqwest_client("https://chain-owner.example"),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+        assert!(matches!(
+            ProfileHostTransportConfig::new(Duration::ZERO)
+                .with_tls_root_pem(TEST_TLS_ROOT_PEM.as_bytes())
+                .build_strict_reqwest_client("https://chain-owner.example"),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+        assert!(matches!(
+            ProfileHostTransportConfig::new(timeout)
+                .build_strict_reqwest_client("http://127.0.0.1:18090"),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+
+        let bearer_config = ProfileHostTransportConfig::new(timeout)
+            .with_loopback_auth(ProfileHostLoopbackAuth::bearer("strict-client-token"));
+        assert!(matches!(
+            bearer_config.build_strict_reqwest_client("http://192.0.2.10:18090"),
+            Err(ChainSdkError::ConfigError(_))
+        ));
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/strict-client-probe"))
+            .and(header("authorization", "Bearer strict-client-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .mount(&server)
+            .await;
+        let client = bearer_config
+            .build_strict_reqwest_client(&server.uri())
+            .unwrap();
+        let response = client
+            .get(format!("{}/strict-client-probe", server.uri()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let deployment_config = ProfileHostTransportConfig::new(timeout).with_loopback_auth(
+            ProfileHostLoopbackAuth::deployment_header("x-chain-owner-auth", "deployment-secret"),
+        );
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/strict-client-probe"))
+            .and(header("x-chain-owner-auth", "deployment-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .mount(&server)
+            .await;
+        let client = deployment_config
+            .build_strict_reqwest_client(&server.uri())
+            .unwrap();
+        let response = client
+            .get(format!("{}/strict-client-probe", server.uri()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let target = MockServer::start().await;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/strict-client-redirect"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/redirected", target.uri())),
+            )
+            .mount(&server)
+            .await;
+        let client = bearer_config
+            .build_strict_reqwest_client(&server.uri())
+            .unwrap();
+        let response = client
+            .get(format!("{}/strict-client-redirect", server.uri()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert!(target.received_requests().await.unwrap().is_empty());
     }
 }
