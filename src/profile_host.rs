@@ -1792,6 +1792,13 @@ struct ChainOwnerErrorEnvelope {
     message: String,
 }
 
+pub(crate) fn is_chain_owner_error_envelope(body: &[u8]) -> bool {
+    matches!(
+        serde_json::from_slice::<ChainOwnerErrorEnvelope>(body),
+        Ok(envelope) if !envelope.code.trim().is_empty()
+    )
+}
+
 pub(crate) fn has_no_store_cache_control(headers: &reqwest::header::HeaderMap) -> bool {
     headers
         .get_all(reqwest::header::CACHE_CONTROL)

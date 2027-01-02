@@ -859,10 +859,15 @@ async fn not_found_maps_to_provider_and_anchor_errors() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!("/person-providers/{PROVIDER_ID}/attested")))
-        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
-            "code": "PERSON_PROVIDER_NOT_FOUND",
-            "message": "missing provider"
-        })))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .insert_header("cache-control", "no-store")
+                .insert_header("content-type", "application/json")
+                .set_body_json(serde_json::json!({
+                    "code": "PERSON_PROVIDER_NOT_FOUND",
+                    "message": "missing provider"
+                })),
+        )
         .mount(&server)
         .await;
     let error = client(&server, roots(SIGNER))
@@ -874,10 +879,15 @@ async fn not_found_maps_to_provider_and_anchor_errors() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!("/anchors/{ANCHOR_ID}/attested")))
-        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
-            "code": "ANCHOR_NOT_FOUND",
-            "message": "missing anchor"
-        })))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .insert_header("cache-control", "no-store")
+                .insert_header("content-type", "application/json")
+                .set_body_json(serde_json::json!({
+                    "code": "ANCHOR_NOT_FOUND",
+                    "message": "missing anchor"
+                })),
+        )
         .mount(&server)
         .await;
     let error = client(&server, roots(SIGNER))
@@ -934,4 +944,166 @@ async fn issued_vc_helper_checks_typed_claim_and_lifecycle() {
         .unwrap_err();
     assert!(matches!(error, ChainSdkError::AttestationInvalid(_)));
     assert!(error.to_string().contains("revoked"));
+}
+
+#[tokio::test]
+async fn strict_provider_and_anchor_reads_reject_uppercase_signatures() {
+    let read_nonce = nonce(0x1a);
+
+    let record = provider_record();
+    let mut provider_attested =
+        attested_provider(&record, PROVIDER_DOMAIN, &read_nonce, NOW, SIGNER);
+    let uppercase = provider_attested.proof.signature.to_ascii_uppercase();
+    assert_ne!(uppercase, provider_attested.proof.signature);
+    provider_attested.proof.signature = uppercase;
+    let server = MockServer::start().await;
+    mount_provider(&server, &provider_attested).await;
+    let error = client(&server, roots(SIGNER))
+        .person_provider_attested_with_nonce_at(PROVIDER_ID, &read_nonce, NOW)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::AttestationInvalid(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("signature must be exactly 128 lowercase hex characters")
+    );
+
+    let anchor = anchor_record(ANCHOR_ID, false, 0);
+    let mut anchor_attested = attested_anchor(&anchor, ANCHOR_DOMAIN, &read_nonce, NOW, SIGNER);
+    let uppercase = anchor_attested.proof.signature.to_ascii_uppercase();
+    assert_ne!(uppercase, anchor_attested.proof.signature);
+    anchor_attested.proof.signature = uppercase;
+    let server = MockServer::start().await;
+    mount_anchor(&server, ANCHOR_ID, &anchor_attested).await;
+    let error = client(&server, roots(SIGNER))
+        .anchor_attested_with_nonce_at(ANCHOR_ID, &read_nonce, NOW)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::AttestationInvalid(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("anchor proof signature must be exactly 128 lowercase hex characters")
+    );
+}
+
+#[tokio::test]
+async fn strict_provider_and_anchor_reads_reject_unknown_envelope_proof_and_record_fields() {
+    let read_nonce = nonce(0x1b);
+    let record = provider_record();
+    let provider_attested = attested_provider(&record, PROVIDER_DOMAIN, &read_nonce, NOW, SIGNER);
+
+    let mut extra_envelope = serde_json::to_value(&provider_attested).unwrap();
+    extra_envelope
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".into(), true.into());
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/person-providers/{PROVIDER_ID}/attested")))
+        .respond_with(json_response(&extra_envelope))
+        .mount(&server)
+        .await;
+    let error = client(&server, roots(SIGNER))
+        .person_provider_attested_with_nonce_at(PROVIDER_ID, &read_nonce, NOW)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::AttestationInvalid(_)));
+    assert!(error.to_string().contains("unknown field"));
+
+    let mut extra_proof = serde_json::to_value(&provider_attested).unwrap();
+    extra_proof["proof"]
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".into(), true.into());
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/person-providers/{PROVIDER_ID}/attested")))
+        .respond_with(json_response(&extra_proof))
+        .mount(&server)
+        .await;
+    let error = client(&server, roots(SIGNER))
+        .person_provider_attested_with_nonce_at(PROVIDER_ID, &read_nonce, NOW)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::AttestationInvalid(_)));
+    assert!(error.to_string().contains("unknown field"));
+
+    let mut extra_record = serde_json::to_value(&record).unwrap();
+    extra_record
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".into(), true.into());
+    let provider_json = serde_json::to_string(&extra_record).unwrap();
+    let proof = sign_record(PROVIDER_DOMAIN, &read_nonce, NOW, &provider_json, SIGNER);
+    let bad_record = AttestedPersonProvider {
+        provider_json,
+        proof,
+    };
+    let server = MockServer::start().await;
+    mount_provider(&server, &bad_record).await;
+    let error = client(&server, roots(SIGNER))
+        .person_provider_attested_with_nonce_at(PROVIDER_ID, &read_nonce, NOW)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::AttestationInvalid(_)));
+    assert!(error.to_string().contains("unknown field"));
+
+    let anchor = anchor_record(ANCHOR_ID, false, 0);
+    let anchor_attested = attested_anchor(&anchor, ANCHOR_DOMAIN, &read_nonce, NOW, SIGNER);
+    let mut extra_envelope = serde_json::to_value(&anchor_attested).unwrap();
+    extra_envelope
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".into(), true.into());
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/anchors/{ANCHOR_ID}/attested")))
+        .respond_with(json_response(&extra_envelope))
+        .mount(&server)
+        .await;
+    let error = client(&server, roots(SIGNER))
+        .anchor_attested_with_nonce_at(ANCHOR_ID, &read_nonce, NOW)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::AttestationInvalid(_)));
+    assert!(error.to_string().contains("unknown field"));
+
+    let mut extra_proof = serde_json::to_value(&anchor_attested).unwrap();
+    extra_proof["proof"]
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".into(), true.into());
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/anchors/{ANCHOR_ID}/attested")))
+        .respond_with(json_response(&extra_proof))
+        .mount(&server)
+        .await;
+    let error = client(&server, roots(SIGNER))
+        .anchor_attested_with_nonce_at(ANCHOR_ID, &read_nonce, NOW)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::AttestationInvalid(_)));
+    assert!(error.to_string().contains("unknown field"));
+
+    let mut extra_record = serde_json::to_value(&anchor).unwrap();
+    extra_record
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".into(), true.into());
+    let anchor_json = serde_json::to_string(&extra_record).unwrap();
+    let bad_record = AttestedAnchor {
+        anchor_json: anchor_json.clone(),
+        proof: sign_anchor(&read_nonce, NOW, &anchor_json, SIGNER),
+    };
+    let server = MockServer::start().await;
+    mount_anchor(&server, ANCHOR_ID, &bad_record).await;
+    let error = client(&server, roots(SIGNER))
+        .anchor_attested_with_nonce_at(ANCHOR_ID, &read_nonce, NOW)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::AttestationInvalid(_)));
+    assert!(error.to_string().contains("unknown field"));
 }

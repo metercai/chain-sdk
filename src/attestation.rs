@@ -5,18 +5,137 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use did_sdk::anchor::AnchorVerificationError;
 use did_sdk::keyvault_core::crypto::{decode_did_key_pubkey, ed25519};
+use serde::Deserialize;
 
-use crate::service_identity::ServiceIdentity;
+use crate::service_identity::{
+    ServiceIdentity, ServiceIdentityState, ServiceKind, ServiceRole, ServiceRoleBinding,
+    ServiceRoleBindingState,
+};
 use crate::{
     AttestedParticipant, AttestedPersonProvider, AttestedPersonProviderList, AttestedService,
     AttestedServiceHostBinding, ChainSdkError, ParticipantRecord, PersonProviderRecord,
-    ServiceHostBindingEvidence,
+    PersonProviderState, ServiceHostBindingEvidence,
 };
 
 /// Maximum accepted clock difference for participant/service attestation
 /// timestamps. The nonce remains the primary replay protection; this bounds
 /// stale/future signed evidence.
 pub const ATTESTATION_MAX_CLOCK_SKEW_SECS: u64 = 300;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictServiceRoleBinding {
+    verification_method: String,
+    role: ServiceRole,
+    scope: Option<String>,
+    state: ServiceRoleBindingState,
+    authority: String,
+    epoch: u64,
+    valid_from: u64,
+    valid_until: Option<u64>,
+}
+
+impl From<StrictServiceRoleBinding> for ServiceRoleBinding {
+    fn from(binding: StrictServiceRoleBinding) -> Self {
+        Self {
+            verification_method: binding.verification_method,
+            role: binding.role,
+            scope: binding.scope,
+            state: binding.state,
+            authority: binding.authority,
+            epoch: binding.epoch,
+            valid_from: binding.valid_from,
+            valid_until: binding.valid_until,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictServiceIdentity {
+    service_id: String,
+    #[serde(default)]
+    service_name: Option<String>,
+    service_kind: ServiceKind,
+    role_bindings: Vec<StrictServiceRoleBinding>,
+    state: ServiceIdentityState,
+}
+
+impl From<StrictServiceIdentity> for ServiceIdentity {
+    fn from(identity: StrictServiceIdentity) -> Self {
+        Self {
+            service_id: identity.service_id,
+            service_name: identity.service_name,
+            service_kind: identity.service_kind,
+            role_bindings: identity.role_bindings.into_iter().map(Into::into).collect(),
+            state: identity.state,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictPersonProviderRecord {
+    provider_id: String,
+    display_name: String,
+    service_id: String,
+    verification_method: String,
+    assurance: Vec<String>,
+    auth_endpoint: String,
+    #[serde(default)]
+    auth_metadata: Option<serde_json::Value>,
+    state: PersonProviderState,
+    #[serde(rename = "default")]
+    is_default: bool,
+    revision: u64,
+    valid_from: u64,
+    valid_until: Option<u64>,
+    created_at: u64,
+    updated_at: u64,
+}
+
+impl From<StrictPersonProviderRecord> for PersonProviderRecord {
+    fn from(record: StrictPersonProviderRecord) -> Self {
+        Self {
+            provider_id: record.provider_id,
+            display_name: record.display_name,
+            service_id: record.service_id,
+            verification_method: record.verification_method,
+            assurance: record.assurance,
+            auth_endpoint: record.auth_endpoint,
+            auth_metadata: record.auth_metadata,
+            state: record.state,
+            is_default: record.is_default,
+            revision: record.revision,
+            valid_from: record.valid_from,
+            valid_until: record.valid_until,
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictServiceHostBindingEvidence {
+    service_id: String,
+    host_id: String,
+    host_key_binding_hash: String,
+    binding_hash: String,
+    valid_until: Option<u64>,
+}
+
+impl From<StrictServiceHostBindingEvidence> for ServiceHostBindingEvidence {
+    fn from(binding: StrictServiceHostBindingEvidence) -> Self {
+        Self {
+            service_id: binding.service_id,
+            host_id: binding.host_id,
+            host_key_binding_hash: binding.host_key_binding_hash,
+            binding_hash: binding.binding_hash,
+            valid_until: binding.valid_until,
+        }
+    }
+}
 
 /// Verify a participant attestation against the pinned signer and request context.
 ///
@@ -106,8 +225,10 @@ pub fn verify_attested_service_at(
         trust_root,
         now,
     )?;
-    let identity: ServiceIdentity = serde_json::from_str(&attested.service_json)
-        .map_err(|error| ChainSdkError::AttestationInvalid(format!("service_json: {error}")))?;
+    let identity: ServiceIdentity =
+        serde_json::from_str::<StrictServiceIdentity>(&attested.service_json)
+            .map(Into::into)
+            .map_err(|error| ChainSdkError::AttestationInvalid(format!("service_json: {error}")))?;
     if identity.service_id != expected_service_id {
         return Err(ChainSdkError::AttestationInvalid(format!(
             "service attestation id {} does not match requested {expected_service_id}",
@@ -160,8 +281,12 @@ pub fn verify_attested_person_provider_at(
         trust_root,
         now,
     )?;
-    let record: PersonProviderRecord = serde_json::from_str(&attested.provider_json)
-        .map_err(|error| ChainSdkError::AttestationInvalid(format!("provider_json: {error}")))?;
+    let record: PersonProviderRecord =
+        serde_json::from_str::<StrictPersonProviderRecord>(&attested.provider_json)
+            .map(Into::into)
+            .map_err(|error| {
+                ChainSdkError::AttestationInvalid(format!("provider_json: {error}"))
+            })?;
     if let Some(expected) = expected_provider_id
         && record.provider_id != expected
     {
@@ -238,16 +363,6 @@ pub fn verify_attested_service_host_binding_at(
             "service host binding evidence does not match the requested service/HostRef".into(),
         ));
     }
-    if binding.binding_hash.trim().is_empty() {
-        return Err(ChainSdkError::AttestationInvalid(
-            "service host binding evidence has an empty binding hash".into(),
-        ));
-    }
-    if binding.host_key_binding_hash.trim().is_empty() {
-        return Err(ChainSdkError::AttestationInvalid(
-            "service host binding evidence has an empty HostKeyBinding hash".into(),
-        ));
-    }
     Ok(binding)
 }
 
@@ -257,7 +372,7 @@ pub fn verify_attested_service_host_binding_at(
 /// HostKeyBinding hash. Callers that have a full [`crate::HostRef`] should use
 /// [`verify_attested_service_host_binding_at`] to bind that hash too. This function still
 /// verifies the proof signer/trust root, domain, nonce, freshness, exact ServiceID and
-/// HostID, and that the signed evidence has non-empty binding and HostKeyBinding hashes.
+/// HostID, and that the signed evidence has well-formed binding and HostKeyBinding digests.
 pub fn verify_attested_service_host_binding_ids_at(
     attested: &AttestedServiceHostBinding,
     expected_service_id: &str,
@@ -271,16 +386,6 @@ pub fn verify_attested_service_host_binding_ids_at(
     if binding.service_id != expected_service_id || binding.host_id != expected_host_id {
         return Err(ChainSdkError::AttestationInvalid(
             "service host binding evidence does not match the requested service/host".into(),
-        ));
-    }
-    if binding.binding_hash.trim().is_empty() {
-        return Err(ChainSdkError::AttestationInvalid(
-            "service host binding evidence has an empty binding hash".into(),
-        ));
-    }
-    if binding.host_key_binding_hash.trim().is_empty() {
-        return Err(ChainSdkError::AttestationInvalid(
-            "service host binding evidence has an empty HostKeyBinding hash".into(),
         ));
     }
     Ok(binding)
@@ -300,11 +405,33 @@ fn parse_attested_service_host_binding_at(
         trust_root,
         now,
     )?;
-    let binding: ServiceHostBindingEvidence = serde_json::from_str(&attested.binding_json)
-        .map_err(|error| {
-            ChainSdkError::AttestationInvalid(format!("service host binding_json: {error}"))
-        })?;
+    let binding: ServiceHostBindingEvidence =
+        serde_json::from_str::<StrictServiceHostBindingEvidence>(&attested.binding_json)
+            .map(Into::into)
+            .map_err(|error| {
+                ChainSdkError::AttestationInvalid(format!("service host binding_json: {error}"))
+            })?;
+    validate_service_host_binding_digest("binding_hash", &binding.binding_hash)?;
+    validate_service_host_binding_digest("host_key_binding_hash", &binding.host_key_binding_hash)?;
     Ok(binding)
+}
+
+fn validate_service_host_binding_digest(field: &str, value: &str) -> Result<(), ChainSdkError> {
+    let Some(hex) = value.strip_prefix("blake2b:") else {
+        return Err(ChainSdkError::AttestationInvalid(format!(
+            "service host binding evidence {field} must be exactly blake2b:<64 lowercase hex>"
+        )));
+    };
+    if hex.len() != 64
+        || !hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(ChainSdkError::AttestationInvalid(format!(
+            "service host binding evidence {field} must be exactly blake2b:<64 lowercase hex>"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn verify_record_proof(
@@ -360,6 +487,16 @@ pub(crate) fn verify_record_proof_at(
     }
     let public = decode_did_key_pubkey(trust_root)
         .map_err(|error| ChainSdkError::AttestationInvalid(format!("trust root: {error}")))?;
+    if proof.signature.len() != 128
+        || !proof
+            .signature
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(ChainSdkError::AttestationInvalid(
+            "attestation signature must be exactly 128 lowercase hex characters".into(),
+        ));
+    }
     let signature = hex::decode(&proof.signature).map_err(|error| {
         ChainSdkError::AttestationInvalid(format!("attestation signature hex: {error}"))
     })?;

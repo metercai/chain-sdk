@@ -10,8 +10,8 @@ use chain_sdk::did_sdk::{AnchorProof, AnchorProofRoots};
 use chain_sdk::profile_host::{ProfileHostLoopbackAuth, ProfileHostTransportConfig};
 use chain_sdk::{
     AttestedService, AttestedServiceHostBinding, ChainOwnerSignedReadClient, ChainSdkError,
-    ServiceHostBindingEvidence, ServiceIdentity, ServiceIdentityState, ServiceKind, ServiceRole,
-    ServiceRoleBinding, ServiceRoleBindingState,
+    HostRef, ServiceHostBindingEvidence, ServiceIdentity, ServiceIdentityState, ServiceKind,
+    ServiceRole, ServiceRoleBinding, ServiceRoleBindingState,
 };
 use serde::Serialize;
 use wiremock::matchers::{method, path, query_param};
@@ -378,8 +378,7 @@ async fn service_host_binding_read_returns_exact_proof_and_evidence() {
     let verified = client(&server, roots(SIGNER))
         .service_host_binding_attested_with_nonce_at(SERVICE_ID, &host_id, &read_nonce, NOW)
         .await
-        .unwrap()
-        .expect("signed host binding");
+        .unwrap();
 
     assert_eq!(verified.proof, attested.proof);
     assert_eq!(verified.binding_json, attested.binding_json);
@@ -394,6 +393,91 @@ async fn service_host_binding_read_returns_exact_proof_and_evidence() {
         &requests[0],
         &format!("/services/{SERVICE_ID}/host-bindings/{host_id}/attested"),
         &read_nonce,
+    );
+}
+
+#[tokio::test]
+async fn service_host_binding_for_host_binds_exact_host_ref_and_rejects_wrong_hkb() {
+    let host_id = host_did(HOST_SEED);
+    let read_nonce = nonce(0x71);
+    let evidence = binding_evidence(SERVICE_ID, &host_id);
+    let expected_host = HostRef {
+        host_id: host_id.clone(),
+        host_key_binding_hash: evidence.host_key_binding_hash.clone(),
+    };
+    let attested = attested_binding(&evidence, BINDING_DOMAIN, &read_nonce, NOW, SIGNER);
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/services/{SERVICE_ID}/host-bindings/{host_id}/attested"
+        )))
+        .and(query_param("nonce", read_nonce.clone()))
+        .respond_with(json_response(&attested))
+        .mount(&server)
+        .await;
+
+    let verified = client(&server, roots(SIGNER))
+        .service_host_binding_attested_for_host_with_nonce_at(
+            SERVICE_ID,
+            &expected_host,
+            &read_nonce,
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(verified.proof, attested.proof);
+    assert_eq!(verified.binding_json, attested.binding_json);
+    assert_eq!(verified.binding, evidence);
+    assert_eq!(verified.attested(), attested);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_signed_get(
+        &requests[0],
+        &format!("/services/{SERVICE_ID}/host-bindings/{host_id}/attested"),
+        &read_nonce,
+    );
+
+    let responder_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/services/{SERVICE_ID}/host-bindings/{host_id}/attested"
+        )))
+        .respond_with(SignedBindingResponder {
+            binding: evidence.clone(),
+            attested_at: NOW,
+            tag: SIGNER,
+        })
+        .mount(&responder_server)
+        .await;
+    let verified = client(&responder_server, roots(SIGNER))
+        .service_host_binding_attested_for_host_at(SERVICE_ID, &expected_host, NOW)
+        .await
+        .unwrap();
+    let requests = responder_server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(is_64_lower_hex(&query_nonce(&requests[0])));
+    assert_eq!(verified.proof.nonce, query_nonce(&requests[0]));
+
+    let mut wrong_evidence = evidence.clone();
+    wrong_evidence.host_key_binding_hash = format!("blake2b:{}", "c".repeat(64));
+    let wrong_attested =
+        attested_binding(&wrong_evidence, BINDING_DOMAIN, &read_nonce, NOW, SIGNER);
+    let server = MockServer::start().await;
+    mount_binding(&server, &host_id, &wrong_attested).await;
+    let error = client(&server, roots(SIGNER))
+        .service_host_binding_attested_for_host_with_nonce_at(
+            SERVICE_ID,
+            &expected_host,
+            &read_nonce,
+            NOW,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::AttestationInvalid(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("does not match the requested service/HostRef")
     );
 }
 
@@ -443,12 +527,10 @@ async fn signed_service_reads_generate_fresh_64_hex_nonces_per_call() {
     let first = binding_client
         .service_host_binding_attested_at(SERVICE_ID, &host_id, NOW)
         .await
-        .unwrap()
         .unwrap();
     let second = binding_client
         .service_host_binding_attested_at(SERVICE_ID, &host_id, NOW)
         .await
-        .unwrap()
         .unwrap();
     let requests = binding_server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2);
@@ -501,7 +583,6 @@ async fn wall_clock_service_wrappers_read_with_fresh_nonces() {
     let verified = client(&binding_server, roots(SIGNER))
         .service_host_binding_attested(SERVICE_ID, &host_id)
         .await
-        .unwrap()
         .unwrap();
     let requests = binding_server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
@@ -542,6 +623,46 @@ async fn binding_error(
         .unwrap_err();
     assert!(matches!(error, ChainSdkError::AttestationInvalid(_)));
     error.to_string()
+}
+
+async fn service_response_error(response: ResponseTemplate) -> ChainSdkError {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/services/{SERVICE_ID}/attested")))
+        .respond_with(response)
+        .mount(&server)
+        .await;
+    client(&server, roots(SIGNER))
+        .service_identity_attested_with_nonce_at(SERVICE_ID, &nonce(0x6d), NOW)
+        .await
+        .unwrap_err()
+}
+
+async fn binding_response_error(host_id: &str, response: ResponseTemplate) -> ChainSdkError {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/services/{SERVICE_ID}/host-bindings/{host_id}/attested"
+        )))
+        .respond_with(response)
+        .mount(&server)
+        .await;
+    client(&server, roots(SIGNER))
+        .service_host_binding_attested_with_nonce_at(SERVICE_ID, host_id, &nonce(0x6d), NOW)
+        .await
+        .unwrap_err()
+}
+
+async fn assert_service_unknown_field_rejected(response: ResponseTemplate) {
+    let error = service_response_error(response).await;
+    assert!(matches!(error, ChainSdkError::AttestationInvalid(_)));
+    assert!(error.to_string().contains("unknown field"), "{error}");
+}
+
+async fn assert_binding_unknown_field_rejected(host_id: &str, response: ResponseTemplate) {
+    let error = binding_response_error(host_id, response).await;
+    assert!(matches!(error, ChainSdkError::AttestationInvalid(_)));
+    assert!(error.to_string().contains("unknown field"), "{error}");
 }
 
 #[tokio::test]
@@ -667,7 +788,7 @@ async fn service_host_binding_read_rejects_wrong_root_signer_domain_nonce_time_a
         SIGNER,
     );
     let message = binding_error(&empty_hash, SIGNER, &host_id, SERVICE_ID, &read_nonce, NOW).await;
-    assert!(message.contains("empty binding hash"));
+    assert!(message.contains("binding_hash must be exactly blake2b:<64 lowercase hex>"));
     let mut empty_host_key_hash = good_evidence.clone();
     empty_host_key_hash.host_key_binding_hash = "   ".into();
     let empty_host_key = attested_binding(
@@ -686,7 +807,7 @@ async fn service_host_binding_read_rejects_wrong_root_signer_domain_nonce_time_a
         NOW,
     )
     .await;
-    assert!(message.contains("empty HostKeyBinding hash"));
+    assert!(message.contains("host_key_binding_hash must be exactly blake2b:<64 lowercase hex>"));
     let mut wrong_version = good.clone();
     wrong_version.proof.version = 2;
     let message = binding_error(
@@ -699,6 +820,169 @@ async fn service_host_binding_read_rejects_wrong_root_signer_domain_nonce_time_a
     )
     .await;
     assert!(message.contains("unsupported attestation proof version"));
+}
+
+#[tokio::test]
+async fn service_host_binding_digests_must_be_exact_blake2b_lowercase_hex() {
+    let host_id = host_did(HOST_SEED);
+    let read_nonce = nonce(0x70);
+    let base = binding_evidence(SERVICE_ID, &host_id);
+    for invalid in [
+        "a".repeat(64),
+        format!("blake2b:{}", "A".repeat(64)),
+        format!("blake2b:{}", "a".repeat(63)),
+        format!("blake2b:{}", "a".repeat(65)),
+        format!("blake2b:{}", "g".repeat(64)),
+        format!("BLAKE2B:{}", "a".repeat(64)),
+    ] {
+        let mut evidence = base.clone();
+        evidence.binding_hash = invalid;
+        let attested = attested_binding(&evidence, BINDING_DOMAIN, &read_nonce, NOW, SIGNER);
+        let message =
+            binding_error(&attested, SIGNER, &host_id, SERVICE_ID, &read_nonce, NOW).await;
+        assert!(
+            message.contains("binding_hash must be exactly blake2b:<64 lowercase hex>"),
+            "{message}"
+        );
+    }
+    for invalid in [
+        "a".repeat(64),
+        format!("blake2b:{}", "A".repeat(64)),
+        format!("blake2b:{}", "a".repeat(63)),
+        format!("blake2b:{}", "a".repeat(65)),
+        format!("blake2b:{}", "g".repeat(64)),
+        format!("BLAKE2B:{}", "a".repeat(64)),
+    ] {
+        let mut evidence = base.clone();
+        evidence.host_key_binding_hash = invalid;
+        let attested = attested_binding(&evidence, BINDING_DOMAIN, &read_nonce, NOW, SIGNER);
+        let message =
+            binding_error(&attested, SIGNER, &host_id, SERVICE_ID, &read_nonce, NOW).await;
+        assert!(
+            message.contains("host_key_binding_hash must be exactly blake2b:<64 lowercase hex>"),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn strict_service_reads_reject_unknown_envelope_proof_and_record_fields() {
+    let read_nonce = nonce(0x6d);
+    let host_id = host_did(HOST_SEED);
+    let identity = service_identity();
+    let service_attested = attested_service(&identity, SERVICE_DOMAIN, &read_nonce, NOW, SIGNER);
+    let evidence = binding_evidence(SERVICE_ID, &host_id);
+    let binding_attested = attested_binding(&evidence, BINDING_DOMAIN, &read_nonce, NOW, SIGNER);
+
+    let mut extra_envelope = serde_json::to_value(&service_attested).unwrap();
+    extra_envelope
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".into(), true.into());
+    assert_service_unknown_field_rejected(json_response(&extra_envelope)).await;
+
+    let mut extra_proof = serde_json::to_value(&service_attested).unwrap();
+    extra_proof["proof"]
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".into(), true.into());
+    assert_service_unknown_field_rejected(json_response(&extra_proof)).await;
+
+    let mut extra_record = serde_json::to_value(&identity).unwrap();
+    extra_record
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".into(), true.into());
+    let service_json = serde_json::to_string(&extra_record).unwrap();
+    let proof = sign_record(SERVICE_DOMAIN, &read_nonce, NOW, &service_json, SIGNER);
+    let bad_record = AttestedService {
+        service_json,
+        proof,
+    };
+    assert_service_unknown_field_rejected(json_response(&bad_record)).await;
+
+    let mut extra_role_binding = serde_json::to_value(&identity).unwrap();
+    extra_role_binding["role_bindings"][0]
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".into(), true.into());
+    let service_json = serde_json::to_string(&extra_role_binding).unwrap();
+    let proof = sign_record(SERVICE_DOMAIN, &read_nonce, NOW, &service_json, SIGNER);
+    let bad_role_binding = AttestedService {
+        service_json,
+        proof,
+    };
+    assert_service_unknown_field_rejected(json_response(&bad_role_binding)).await;
+
+    let mut extra_binding_envelope = serde_json::to_value(&binding_attested).unwrap();
+    extra_binding_envelope
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".into(), true.into());
+    assert_binding_unknown_field_rejected(&host_id, json_response(&extra_binding_envelope)).await;
+
+    let mut extra_binding_proof = serde_json::to_value(&binding_attested).unwrap();
+    extra_binding_proof["proof"]
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".into(), true.into());
+    assert_binding_unknown_field_rejected(&host_id, json_response(&extra_binding_proof)).await;
+
+    let mut extra_binding_record = serde_json::to_value(&evidence).unwrap();
+    extra_binding_record
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".into(), true.into());
+    let binding_json = serde_json::to_string(&extra_binding_record).unwrap();
+    let proof = sign_record(BINDING_DOMAIN, &read_nonce, NOW, &binding_json, SIGNER);
+    let bad_binding_record = AttestedServiceHostBinding {
+        binding_json,
+        proof,
+    };
+    assert_binding_unknown_field_rejected(&host_id, json_response(&bad_binding_record)).await;
+}
+
+#[tokio::test]
+async fn strict_service_reads_reject_uppercase_or_malformed_signatures() {
+    let read_nonce = nonce(0x6d);
+    let host_id = host_did(HOST_SEED);
+    let identity = service_identity();
+    let mut service_attested =
+        attested_service(&identity, SERVICE_DOMAIN, &read_nonce, NOW, SIGNER);
+    let uppercase = service_attested.proof.signature.to_ascii_uppercase();
+    assert_ne!(uppercase, service_attested.proof.signature);
+    service_attested.proof.signature = uppercase;
+    let error = service_response_error(json_response(&service_attested)).await;
+    assert!(matches!(error, ChainSdkError::AttestationInvalid(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("signature must be exactly 128 lowercase hex characters")
+    );
+
+    let evidence = binding_evidence(SERVICE_ID, &host_id);
+    let mut binding_attested =
+        attested_binding(&evidence, BINDING_DOMAIN, &read_nonce, NOW, SIGNER);
+    let uppercase = binding_attested.proof.signature.to_ascii_uppercase();
+    assert_ne!(uppercase, binding_attested.proof.signature);
+    binding_attested.proof.signature = uppercase;
+    let error = binding_response_error(&host_id, json_response(&binding_attested)).await;
+    assert!(matches!(error, ChainSdkError::AttestationInvalid(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("signature must be exactly 128 lowercase hex characters")
+    );
+
+    let mut short_service = attested_service(&identity, SERVICE_DOMAIN, &read_nonce, NOW, SIGNER);
+    short_service.proof.signature.truncate(127);
+    let error = service_response_error(json_response(&short_service)).await;
+    assert!(matches!(error, ChainSdkError::AttestationInvalid(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("signature must be exactly 128 lowercase hex characters")
+    );
 }
 
 #[tokio::test]
@@ -857,16 +1141,21 @@ async fn strict_service_reads_refuse_redirects() {
 }
 
 #[tokio::test]
-async fn service_reads_map_404_without_treating_absent_binding_as_verified() {
+async fn service_reads_treat_404_as_errors_not_semantic_absence() {
     let read_nonce = nonce(0x69);
     let host_id = host_did(HOST_SEED);
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!("/services/{SERVICE_ID}/attested")))
-        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
-            "code": "SERVICE_NOT_FOUND",
-            "message": "missing service"
-        })))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .insert_header("cache-control", "no-store")
+                .insert_header("content-type", "application/json")
+                .set_body_json(serde_json::json!({
+                    "code": "SERVICE_NOT_FOUND",
+                    "message": "missing service"
+                })),
+        )
         .mount(&server)
         .await;
     let error = client(&server, roots(SIGNER))
@@ -880,17 +1169,135 @@ async fn service_reads_map_404_without_treating_absent_binding_as_verified() {
         .and(path(format!(
             "/services/{SERVICE_ID}/host-bindings/{host_id}/attested"
         )))
-        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
-            "code": "SERVICE_HOST_BINDING_NOT_ACTIVE",
-            "message": "no active binding"
-        })))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .insert_header("cache-control", "no-store")
+                .insert_header("content-type", "application/json")
+                .set_body_json(serde_json::json!({
+                    "code": "SERVICE_HOST_BINDING_NOT_ACTIVE",
+                    "message": "no active binding"
+                })),
+        )
         .mount(&server)
         .await;
-    let verified = client(&server, roots(SIGNER))
+    let error = client(&server, roots(SIGNER))
         .service_host_binding_attested_with_nonce_at(SERVICE_ID, &host_id, &read_nonce, NOW)
         .await
-        .unwrap();
-    assert!(verified.is_none());
+        .unwrap_err();
+    assert!(matches!(error, ChainSdkError::ChainUnavailable(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("unsigned absence is not accepted")
+    );
+}
+
+#[tokio::test]
+async fn unsigned_proxy_malformed_and_mislabeled_errors_fail_closed() {
+    let host_id = host_did(HOST_SEED);
+
+    let error =
+        service_response_error(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "code": "SERVICE_NOT_FOUND",
+            "message": "missing service"
+        })))
+        .await;
+    assert!(matches!(error, ChainSdkError::ChainUnavailable(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("missing Cache-Control: no-store")
+    );
+
+    let error = service_response_error(
+        ResponseTemplate::new(404)
+            .insert_header("cache-control", "no-store")
+            .insert_header("content-type", "text/html")
+            .set_body_string("<html><body>proxy error</body></html>"),
+    )
+    .await;
+    assert!(matches!(error, ChainSdkError::ChainUnavailable(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("Content-Type must be application/json")
+    );
+
+    let error = service_response_error(
+        ResponseTemplate::new(404)
+            .insert_header("cache-control", "no-store")
+            .insert_header("content-type", "application/json")
+            .set_body_json(serde_json::json!({"message": "missing code"})),
+    )
+    .await;
+    assert!(matches!(error, ChainSdkError::ChainUnavailable(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("not a valid chain-owner error envelope")
+    );
+
+    let error = binding_response_error(
+        &host_id,
+        ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "code": "SERVICE_HOST_BINDING_NOT_ACTIVE",
+            "message": "no active binding"
+        })),
+    )
+    .await;
+    assert!(matches!(error, ChainSdkError::ChainUnavailable(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("missing Cache-Control: no-store")
+    );
+
+    let error = binding_response_error(
+        &host_id,
+        ResponseTemplate::new(404)
+            .insert_header("cache-control", "no-store")
+            .insert_header("content-type", "text/plain")
+            .set_body_string("proxy 404"),
+    )
+    .await;
+    assert!(matches!(error, ChainSdkError::ChainUnavailable(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("Content-Type must be application/json")
+    );
+
+    let error = service_response_error(
+        ResponseTemplate::new(503)
+            .insert_header("content-type", "text/html")
+            .set_body_string("<html>proxy unavailable</html>"),
+    )
+    .await;
+    assert!(matches!(error, ChainSdkError::ChainUnavailable(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("missing Cache-Control: no-store")
+    );
+
+    let error = service_response_error(
+        ResponseTemplate::new(503)
+            .insert_header("cache-control", "no-store")
+            .insert_header("content-type", "application/json")
+            .set_body_json(serde_json::json!({
+                "code": "UNAVAILABLE",
+                "message": "chain-owner unavailable"
+            })),
+    )
+    .await;
+    assert!(matches!(
+        error,
+        ChainSdkError::ProfileHostRejected {
+            status: 503,
+            ref code,
+            ..
+        } if code == "UNAVAILABLE"
+    ));
 }
 
 #[tokio::test]
@@ -983,6 +1390,43 @@ async fn service_reads_preserve_suspended_state_and_inactive_role_bindings() {
 }
 
 #[tokio::test]
+async fn service_reads_preserve_active_role_binding_after_validity_elapsed() {
+    let server = MockServer::start().await;
+    let read_nonce = nonce(0x6e);
+    let mut identity = service_identity();
+    let elapsed = identity
+        .role_bindings
+        .iter_mut()
+        .find(|binding| {
+            binding.role == ServiceRole::Issuer && binding.state == ServiceRoleBindingState::Active
+        })
+        .unwrap();
+    elapsed.valid_until = Some(NOW - 1);
+    let expected = identity.clone();
+    let attestation_doc = identity.clone();
+    let attested = attested_service(&attestation_doc, SERVICE_DOMAIN, &read_nonce, NOW, SIGNER);
+    mount_service(&server, &attested).await;
+
+    let verified = client(&server, roots(SIGNER))
+        .service_identity_attested_with_nonce_at(SERVICE_ID, &read_nonce, NOW)
+        .await
+        .unwrap();
+    assert_eq!(verified.identity, expected);
+    let stored = verified
+        .identity
+        .role_bindings
+        .iter()
+        .find(|binding| {
+            binding.role == ServiceRole::Issuer && binding.scope.as_deref() == Some("mail")
+        })
+        .unwrap();
+    assert_eq!(stored.state, ServiceRoleBindingState::Active);
+    assert_eq!(stored.valid_until, Some(NOW - 1));
+    assert!(!stored.is_active_at(NOW));
+    assert_eq!(verified.attested(), attested);
+}
+
+#[tokio::test]
 async fn service_freshness_window_accepts_exact_300_second_edges() {
     for offset in [-300i64, 300] {
         let attested_at = NOW.checked_add_signed(offset).unwrap();
@@ -1010,7 +1454,6 @@ async fn service_freshness_window_accepts_exact_300_second_edges() {
         client(&server, roots(SIGNER))
             .service_host_binding_attested_with_nonce_at(SERVICE_ID, &host_id, &read_nonce, NOW)
             .await
-            .unwrap()
             .unwrap();
     }
 }
