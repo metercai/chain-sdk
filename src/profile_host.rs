@@ -370,7 +370,10 @@ impl ProfileHostClient {
     /// [`HostEnrollmentActivationReceiptPayload`]. The returned epoch-1 PCS must equal the PCS
     /// deterministically built from the activation's initial registration, the returned HIA must
     /// equal the submitted HIA, and the active enrollment claim/reservation/Provider fields must
-    /// match the path and activation.
+    /// match the path and activation. The receipt's top-level `state_version` and `audit_id` are
+    /// the original activation commit's metadata and must be in the positive signed-64-bit range
+    /// `1..=2^63-1`; they are preserved from the signed payload even when a replay carries a fresh
+    /// `HostProof` timestamp and are not compared with current chain-owner state versions.
     pub async fn activate_enrollment_envelope(
         &self,
         reservation_id: &str,
@@ -404,6 +407,7 @@ impl ProfileHostClient {
             reservation_nonce,
         )
         .map_err(|error| proof_error("host enrollment activation receipt", error))?;
+        validate_enrollment_activation_receipt_metadata(&payload)?;
         let expected_pcs = PersonControlState::initial(&activation.initial_registration.body)
             .map_err(|error| {
                 ChainSdkError::InvalidArgument(format!(
@@ -1592,6 +1596,22 @@ fn person_control_attestation_error(context: &str, error: PersonControlError) ->
     ChainSdkError::AttestationInvalid(format!("{context}: {error}"))
 }
 
+fn validate_enrollment_activation_receipt_metadata(
+    payload: &HostEnrollmentActivationReceiptPayload,
+) -> Result<(), ChainSdkError> {
+    if payload.state_version == 0 || payload.state_version > i64::MAX as u64 {
+        return Err(invalid_proof(
+            "enrollment activation receipt state_version must be in the positive signed-64-bit range 1..=2^63-1",
+        ));
+    }
+    if payload.audit_id == 0 || payload.audit_id > i64::MAX as u64 {
+        return Err(invalid_proof(
+            "enrollment activation receipt audit_id must be in the positive signed-64-bit range 1..=2^63-1",
+        ));
+    }
+    Ok(())
+}
+
 fn proof_error(context: &str, error: HostLifecycleError) -> ChainSdkError {
     ChainSdkError::AttestationInvalid(format!("{context}: {error}"))
 }
@@ -1855,6 +1875,8 @@ mod tests {
             .unwrap(),
             host_claim: active_claim(f),
             host_identity_anchor: f.hia.clone(),
+            state_version: 300,
+            audit_id: 400,
         }
     }
 
@@ -4548,5 +4570,137 @@ mod tests {
             Err(ChainSdkError::InvalidArgument(_))
         ));
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn enrollment_activation_receipt_requires_positive_in_range_metadata() {
+        let f = enrollment_fixture();
+        let activation = activation_fixture(&f);
+        let base = enrollment_receipt_payload(&f, &activation);
+        let nonce_value = f.body.reservation_nonce.clone();
+        let above_range = i64::MAX as u64 + 1;
+        let invalid_cases = vec![
+            ("zero state_version", {
+                let mut payload = base.clone();
+                payload.state_version = 0;
+                payload
+            }),
+            ("zero audit_id", {
+                let mut payload = base.clone();
+                payload.audit_id = 0;
+                payload
+            }),
+            ("state_version above signed range", {
+                let mut payload = base.clone();
+                payload.state_version = above_range;
+                payload
+            }),
+            ("audit_id above signed range", {
+                let mut payload = base.clone();
+                payload.audit_id = above_range;
+                payload
+            }),
+        ];
+        for (label, payload) in invalid_cases {
+            let server = MockServer::start().await;
+            mount_post(
+                &server,
+                format!(
+                    "/host-reservations/{}/enrollment-activation",
+                    f.binding.reservation_id
+                ),
+                proof_json(
+                    &payload,
+                    HOST_ENROLLMENT_ACTIVATION_RECEIPT_PROOF_DOMAIN,
+                    &nonce_value,
+                    now_unix(),
+                ),
+            )
+            .await;
+            let client = client_for(&server);
+            let result = client
+                .activate_enrollment_envelope(&f.binding.reservation_id, &nonce_value, &activation)
+                .await;
+            assert!(
+                matches!(result, Err(ChainSdkError::AttestationInvalid(_))),
+                "{label}: {result:?}"
+            );
+        }
+
+        let mut max_payload = base;
+        max_payload.state_version = i64::MAX as u64;
+        max_payload.audit_id = i64::MAX as u64;
+        max_payload.validate().unwrap();
+        let server = MockServer::start().await;
+        mount_post(
+            &server,
+            format!(
+                "/host-reservations/{}/enrollment-activation",
+                f.binding.reservation_id
+            ),
+            proof_json(
+                &max_payload,
+                HOST_ENROLLMENT_ACTIVATION_RECEIPT_PROOF_DOMAIN,
+                &nonce_value,
+                now_unix(),
+            ),
+        )
+        .await;
+        let client = client_for(&server);
+        let verified = client
+            .activate_enrollment_envelope(&f.binding.reservation_id, &nonce_value, &activation)
+            .await
+            .unwrap();
+        assert_eq!(verified.payload.state_version, i64::MAX as u64);
+        assert_eq!(verified.payload.audit_id, i64::MAX as u64);
+    }
+
+    #[tokio::test]
+    async fn enrollment_activation_replay_accepts_fresh_proof_and_preserves_metadata() {
+        let f = enrollment_fixture();
+        let activation = activation_fixture(&f);
+        let mut payload = enrollment_receipt_payload(&f, &activation);
+        payload.state_version = 777_777;
+        payload.audit_id = 888_888;
+        payload.validate().unwrap();
+        let nonce_value = f.body.reservation_nonce.clone();
+        let now = now_unix();
+        let first_proof = chain_proof(
+            &payload,
+            HOST_ENROLLMENT_ACTIVATION_RECEIPT_PROOF_DOMAIN,
+            &nonce_value,
+            now,
+        );
+        let replay_proof = chain_proof(
+            &payload,
+            HOST_ENROLLMENT_ACTIVATION_RECEIPT_PROOF_DOMAIN,
+            &nonce_value,
+            now + 1,
+        );
+        assert_ne!(first_proof, replay_proof);
+        let server = MockServer::start().await;
+        mount_post(
+            &server,
+            format!(
+                "/host-reservations/{}/enrollment-activation",
+                f.binding.reservation_id
+            ),
+            serde_json::to_value(&replay_proof).unwrap(),
+        )
+        .await;
+        let client = client_for(&server);
+        let verified = client
+            .activate_enrollment_envelope(&f.binding.reservation_id, &nonce_value, &activation)
+            .await
+            .unwrap();
+        assert_eq!(verified.payload, payload);
+        assert_eq!(verified.payload.state_version, 777_777);
+        assert_eq!(verified.payload.audit_id, 888_888);
+        assert_eq!(verified.host_proof, replay_proof);
+        let fetched = client
+            .activate_enrollment(&f.binding.reservation_id, &nonce_value, &activation)
+            .await
+            .unwrap();
+        assert_eq!(fetched, payload);
     }
 }
