@@ -76,12 +76,35 @@ pub fn verify_attested_service(
     expected_nonce: &str,
     trust_root: &str,
 ) -> Result<ServiceIdentity, ChainSdkError> {
-    verify_record_proof(
+    verify_attested_service_at(
+        attested,
+        expected_service_id,
+        expected_nonce,
+        trust_root,
+        now_unix(),
+    )
+}
+
+/// Verify a service-identity attestation at an explicit trusted clock.
+///
+/// This is [`verify_attested_service`] with the freshness window evaluated against
+/// `now` (Unix seconds) instead of the process wall clock. It returns the complete
+/// signed [`ServiceIdentity`], including every role binding, without applying any
+/// active/scope policy.
+pub fn verify_attested_service_at(
+    attested: &AttestedService,
+    expected_service_id: &str,
+    expected_nonce: &str,
+    trust_root: &str,
+    now: u64,
+) -> Result<ServiceIdentity, ChainSdkError> {
+    verify_record_proof_at(
         "ServiceAttestation-v1",
         &attested.service_json,
         &attested.proof,
         expected_nonce,
         trust_root,
+        now,
     )?;
     let identity: ServiceIdentity = serde_json::from_str(&attested.service_json)
         .map_err(|error| ChainSdkError::AttestationInvalid(format!("service_json: {error}")))?;
@@ -182,17 +205,31 @@ pub fn verify_attested_service_host_binding(
     expected_nonce: &str,
     trust_root: &str,
 ) -> Result<ServiceHostBindingEvidence, ChainSdkError> {
-    verify_record_proof(
-        "ServiceHostBindingAttestation-v1",
-        &attested.binding_json,
-        &attested.proof,
+    verify_attested_service_host_binding_at(
+        attested,
+        expected_service_id,
+        expected_host,
         expected_nonce,
         trust_root,
-    )?;
-    let binding: ServiceHostBindingEvidence = serde_json::from_str(&attested.binding_json)
-        .map_err(|error| {
-            ChainSdkError::AttestationInvalid(format!("service host binding_json: {error}"))
-        })?;
+        now_unix(),
+    )
+}
+
+/// Verify Service HostBinding evidence at an explicit trusted clock.
+///
+/// This is [`verify_attested_service_host_binding`] with the freshness window
+/// evaluated against `now` instead of the process wall clock. It binds the exact
+/// ServiceID, HostID and HostKeyBinding hash.
+pub fn verify_attested_service_host_binding_at(
+    attested: &AttestedServiceHostBinding,
+    expected_service_id: &str,
+    expected_host: &crate::HostRef,
+    expected_nonce: &str,
+    trust_root: &str,
+    now: u64,
+) -> Result<ServiceHostBindingEvidence, ChainSdkError> {
+    let binding =
+        parse_attested_service_host_binding_at(attested, expected_nonce, trust_root, now)?;
     if binding.service_id != expected_service_id
         || binding.host_id != expected_host.host_id
         || binding.host_key_binding_hash != expected_host.host_key_binding_hash
@@ -206,6 +243,67 @@ pub fn verify_attested_service_host_binding(
             "service host binding evidence has an empty binding hash".into(),
         ));
     }
+    if binding.host_key_binding_hash.trim().is_empty() {
+        return Err(ChainSdkError::AttestationInvalid(
+            "service host binding evidence has an empty HostKeyBinding hash".into(),
+        ));
+    }
+    Ok(binding)
+}
+
+/// Verify Service HostBinding evidence against exact ServiceID and HostID at `now`.
+///
+/// The chain-owner route addressed by ServiceID and HostID does not carry an expected
+/// HostKeyBinding hash. Callers that have a full [`crate::HostRef`] should use
+/// [`verify_attested_service_host_binding_at`] to bind that hash too. This function still
+/// verifies the proof signer/trust root, domain, nonce, freshness, exact ServiceID and
+/// HostID, and that the signed evidence has non-empty binding and HostKeyBinding hashes.
+pub fn verify_attested_service_host_binding_ids_at(
+    attested: &AttestedServiceHostBinding,
+    expected_service_id: &str,
+    expected_host_id: &str,
+    expected_nonce: &str,
+    trust_root: &str,
+    now: u64,
+) -> Result<ServiceHostBindingEvidence, ChainSdkError> {
+    let binding =
+        parse_attested_service_host_binding_at(attested, expected_nonce, trust_root, now)?;
+    if binding.service_id != expected_service_id || binding.host_id != expected_host_id {
+        return Err(ChainSdkError::AttestationInvalid(
+            "service host binding evidence does not match the requested service/host".into(),
+        ));
+    }
+    if binding.binding_hash.trim().is_empty() {
+        return Err(ChainSdkError::AttestationInvalid(
+            "service host binding evidence has an empty binding hash".into(),
+        ));
+    }
+    if binding.host_key_binding_hash.trim().is_empty() {
+        return Err(ChainSdkError::AttestationInvalid(
+            "service host binding evidence has an empty HostKeyBinding hash".into(),
+        ));
+    }
+    Ok(binding)
+}
+
+fn parse_attested_service_host_binding_at(
+    attested: &AttestedServiceHostBinding,
+    expected_nonce: &str,
+    trust_root: &str,
+    now: u64,
+) -> Result<ServiceHostBindingEvidence, ChainSdkError> {
+    verify_record_proof_at(
+        "ServiceHostBindingAttestation-v1",
+        &attested.binding_json,
+        &attested.proof,
+        expected_nonce,
+        trust_root,
+        now,
+    )?;
+    let binding: ServiceHostBindingEvidence = serde_json::from_str(&attested.binding_json)
+        .map_err(|error| {
+            ChainSdkError::AttestationInvalid(format!("service host binding_json: {error}"))
+        })?;
     Ok(binding)
 }
 

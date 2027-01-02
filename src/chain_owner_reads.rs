@@ -1,9 +1,12 @@
-//! Strict, proof-preserving chain-owner signed reads for Person Provider records and anchors.
+//! Strict, proof-preserving chain-owner signed reads for Person Provider records, ServiceIdentity,
+//! Service HostBindings and anchors.
 //!
 //! [`ChainOwnerSignedReadClient`] is the production read path for the signed routes
-//! `GET /person-providers/{provider_id}/attested?nonce=<64hex>` and
-//! `GET /anchors/{anchor_id}/attested?nonce=<64hex>`. It has no legacy or unverified constructor:
-//! every client uses [`ProfileHostTransportConfig`] through
+//! `GET /person-providers/{provider_id}/attested?nonce=<64hex>`,
+//! `GET /services/{service_id}/attested?nonce=<64hex>`,
+//! `GET /services/{service_id}/host-bindings/{host_id}/attested?nonce=<64hex>` and
+//! `GET /anchors/{anchor_id}/attested?nonce=<64hex>`. It has no legacy or unverified
+//! constructor: every client uses [`ProfileHostTransportConfig`] through
 //! [`ProfileHostTransportConfig::build_strict_reqwest_client`], so HTTPS requires explicitly
 //! pinned TLS roots (no system/webpki roots), HTTP is allowed only on a literal loopback IP with
 //! a non-empty authentication header, redirects are disabled, and the timeout and response body
@@ -15,13 +18,17 @@
 //! [`crate::profile_host::ProfileHostClient`] HostProof roots. It never accepts a signer, nonce
 //! or proof trust root from a response. Provider reads verify the
 //! `PersonProviderAttestation-v1` proof and return the exact proof and signed JSON together with
-//! the decoded [`PersonProviderRecord`]. Anchor reads verify the `AnchorProof-v1` proof and
-//! return the exact proof and signed JSON together with the decoded [`AnchorRecord`]. Freshness
-//! is evaluated against the caller-supplied trusted `now` and the 300-second chain-owner
-//! attestation window.
+//! the decoded [`PersonProviderRecord`]. Service reads verify the `ServiceAttestation-v1` or
+//! `ServiceHostBindingAttestation-v1` proof under the same pinned roots, binding the exact
+//! ServiceID/HostID, nonce and freshness, and return the complete signed ServiceIdentity
+//! (including every historical role binding) or HostBinding evidence unchanged. Anchor reads
+//! verify the `AnchorProof-v1` proof and return the exact proof and signed JSON together with the
+//! decoded [`AnchorRecord`]. Freshness is evaluated against the caller-supplied trusted `now` and
+//! the 300-second chain-owner attestation window.
 //!
-//! This layer deliberately does not impose App policy: Provider state/validity filtering and
-//! authority-key, credential, receipt, revocation and lifecycle checks remain the caller's job.
+//! This layer deliberately does not impose App policy: Provider/Service/HostBinding state and
+//! validity filtering, role/scope authorization and authority-key, credential, receipt, revocation
+//! and lifecycle checks remain the caller's job.
 //! [`ChainOwnerSignedReadClient::anchor_attested_issued_vc_at`] is an optional clearly named
 //! helper that additionally checks the typed `IssuedVc` claim and anchor lifecycle through
 //! did-sdk's `AnchorVerifier` and `IssuedVcClaimVerifier`.
@@ -41,11 +48,15 @@ use crate::profile_host::{
     has_no_store_cache_control, read_bounded_body, validate_nonce,
 };
 use crate::{
-    ATTESTATION_MAX_CLOCK_SKEW_SECS, AttestedPersonProvider, ChainSdkError, PersonProviderRecord,
+    ATTESTATION_MAX_CLOCK_SKEW_SECS, AttestedPersonProvider, AttestedService,
+    AttestedServiceHostBinding, ChainSdkError, PersonProviderRecord, ServiceHostBindingEvidence,
+    ServiceIdentity, validate_service_id,
 };
 
 const MAX_ANCHOR_ID_BYTES: usize = 256;
 const PERSON_PROVIDER_ATTESTED_CONTEXT: &str = "person provider attested";
+const SERVICE_IDENTITY_ATTESTED_CONTEXT: &str = "service identity attested";
+const SERVICE_HOST_BINDING_ATTESTED_CONTEXT: &str = "service host binding attested";
 const ANCHOR_ATTESTED_CONTEXT: &str = "anchor attested";
 
 /// Verified Person Provider attestation with its exact chain-owner proof and signed JSON.
@@ -74,6 +85,68 @@ impl VerifiedPersonProviderAttestation {
     pub fn into_attested(self) -> AttestedPersonProvider {
         AttestedPersonProvider {
             provider_json: self.provider_json,
+            proof: self.proof,
+        }
+    }
+}
+
+/// Verified ServiceIdentity attestation with its exact chain-owner proof and signed JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedServiceIdentityAttestation {
+    /// Exact `ServiceAttestation-v1` chain-owner proof envelope.
+    pub proof: AnchorProof,
+    /// Exact `service_json` string covered by `proof`.
+    pub service_json: String,
+    /// Complete decoded ServiceIdentity covered by `proof`, including all role-binding history.
+    pub identity: ServiceIdentity,
+}
+
+impl VerifiedServiceIdentityAttestation {
+    /// Rebuild the exact `AttestedService` wire envelope that was verified.
+    #[must_use]
+    pub fn attested(&self) -> AttestedService {
+        AttestedService {
+            service_json: self.service_json.clone(),
+            proof: self.proof.clone(),
+        }
+    }
+
+    /// Consume this result and return the exact `AttestedService` envelope that was verified.
+    #[must_use]
+    pub fn into_attested(self) -> AttestedService {
+        AttestedService {
+            service_json: self.service_json,
+            proof: self.proof,
+        }
+    }
+}
+
+/// Verified ServiceHostBinding attestation with its exact chain-owner proof and signed JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedServiceHostBindingAttestation {
+    /// Exact `ServiceHostBindingAttestation-v1` chain-owner proof envelope.
+    pub proof: AnchorProof,
+    /// Exact `binding_json` string covered by `proof`.
+    pub binding_json: String,
+    /// Decoded HostBinding evidence covered by `proof`.
+    pub binding: ServiceHostBindingEvidence,
+}
+
+impl VerifiedServiceHostBindingAttestation {
+    /// Rebuild the exact `AttestedServiceHostBinding` wire envelope that was verified.
+    #[must_use]
+    pub fn attested(&self) -> AttestedServiceHostBinding {
+        AttestedServiceHostBinding {
+            binding_json: self.binding_json.clone(),
+            proof: self.proof.clone(),
+        }
+    }
+
+    /// Consume this result and return the exact `AttestedServiceHostBinding` envelope that was verified.
+    #[must_use]
+    pub fn into_attested(self) -> AttestedServiceHostBinding {
+        AttestedServiceHostBinding {
+            binding_json: self.binding_json,
             proof: self.proof,
         }
     }
@@ -196,6 +269,16 @@ impl ChainOwnerSignedReadClient {
         context: &str,
         not_found: impl FnOnce() -> ChainSdkError,
     ) -> Result<T, ChainSdkError> {
+        self.get_signed_json_optional(url, context)
+            .await?
+            .ok_or_else(not_found)
+    }
+
+    async fn get_signed_json_optional<T: DeserializeOwned>(
+        &self,
+        url: Url,
+        context: &str,
+    ) -> Result<Option<T>, ChainSdkError> {
         let response = self
             .http
             .get(url)
@@ -212,7 +295,7 @@ impl ChainOwnerSignedReadClient {
             .map(str::to_owned);
         let body = read_bounded_body(response, context).await?;
         if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(not_found());
+            return Ok(None);
         }
         if !status.is_success() {
             return Err(chain_owner_rejection(status, &body, context));
@@ -234,7 +317,7 @@ impl ChainOwnerSignedReadClient {
                 "{context}: success response Content-Type must be application/json"
             )));
         }
-        serde_json::from_slice(&body).map_err(|error| {
+        serde_json::from_slice(&body).map(Some).map_err(|error| {
             ChainSdkError::AttestationInvalid(format!(
                 "{context}: response is not valid JSON: {error}"
             ))
@@ -296,6 +379,136 @@ impl ChainOwnerSignedReadClient {
         provider_id: &str,
     ) -> Result<VerifiedPersonProviderAttestation, ChainSdkError> {
         self.person_provider_attested_at(provider_id, now_unix())
+            .await
+    }
+
+    /// Fetch and verify one ServiceIdentity using an explicit nonce and trusted clock.
+    ///
+    /// `service_id` must be a canonical bare `did:web` ServiceID. The `ServiceAttestation-v1`
+    /// proof is verified under the client's pinned AnchorProof roots, with exact ServiceID,
+    /// nonce and 300-second freshness binding evaluated at `now`. The complete signed identity,
+    /// including every active, revoked or expired role binding and every scope, is returned
+    /// unchanged; this method does not apply service-state, role or scope policy.
+    pub async fn service_identity_attested_with_nonce_at(
+        &self,
+        service_id: &str,
+        nonce: &str,
+        now: u64,
+    ) -> Result<VerifiedServiceIdentityAttestation, ChainSdkError> {
+        validate_service_id(service_id)?;
+        validate_nonce("attestation nonce", nonce, 64)?;
+        let url = self.url(&["services", service_id, "attested"], nonce)?;
+        let attested: AttestedService = self
+            .get_signed_json(url, SERVICE_IDENTITY_ATTESTED_CONTEXT, || {
+                ChainSdkError::ServiceIdentityNotFound(service_id.to_string())
+            })
+            .await?;
+        let identity = verify_service_identity_at(
+            &self.anchor_proof_roots,
+            service_id,
+            nonce,
+            &attested,
+            now,
+        )?;
+        Ok(VerifiedServiceIdentityAttestation {
+            proof: attested.proof,
+            service_json: attested.service_json,
+            identity,
+        })
+    }
+
+    /// Fetch and verify one ServiceIdentity with a fresh CSPRNG 64-hex nonce at `now`.
+    pub async fn service_identity_attested_at(
+        &self,
+        service_id: &str,
+        now: u64,
+    ) -> Result<VerifiedServiceIdentityAttestation, ChainSdkError> {
+        let nonce = crate::attestation::fresh_hex_attestation_nonce()?;
+        self.service_identity_attested_with_nonce_at(service_id, &nonce, now)
+            .await
+    }
+
+    /// Fetch and verify one ServiceIdentity with a fresh 64-hex nonce at the local wall clock.
+    ///
+    /// Prefer [`Self::service_identity_attested_at`] when the caller owns one consistent trusted
+    /// time for a multi-read gate.
+    pub async fn service_identity_attested(
+        &self,
+        service_id: &str,
+    ) -> Result<VerifiedServiceIdentityAttestation, ChainSdkError> {
+        self.service_identity_attested_at(service_id, now_unix())
+            .await
+    }
+
+    /// Fetch and verify the Service HostBinding for an exact ServiceID and HostID.
+    ///
+    /// `service_id` must be a canonical bare `did:web` ServiceID and `host_id` an Ed25519
+    /// `did:key` HostID. The `ServiceHostBindingAttestation-v1` proof is verified under the
+    /// client's pinned AnchorProof roots, binding the exact ServiceID and HostID, nonce and
+    /// 300-second freshness at `now`. The returned evidence is not lifecycle-filtered by this
+    /// layer: callers apply their own state, validity, scope and HostKeyBinding policy. A `404`
+    /// response (unknown/inactive HostID, absent binding or no currently active binding) maps to
+    /// `Ok(None)`; transport, response-shape and proof failures propagate as errors.
+    pub async fn service_host_binding_attested_with_nonce_at(
+        &self,
+        service_id: &str,
+        host_id: &str,
+        nonce: &str,
+        now: u64,
+    ) -> Result<Option<VerifiedServiceHostBindingAttestation>, ChainSdkError> {
+        validate_service_id(service_id)?;
+        validate_host_id(host_id)?;
+        validate_nonce("attestation nonce", nonce, 64)?;
+        let url = self.url(
+            &["services", service_id, "host-bindings", host_id, "attested"],
+            nonce,
+        )?;
+        let Some(attested) = self
+            .get_signed_json_optional::<AttestedServiceHostBinding>(
+                url,
+                SERVICE_HOST_BINDING_ATTESTED_CONTEXT,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let binding = verify_service_host_binding_at(
+            &self.anchor_proof_roots,
+            service_id,
+            host_id,
+            nonce,
+            &attested,
+            now,
+        )?;
+        Ok(Some(VerifiedServiceHostBindingAttestation {
+            proof: attested.proof,
+            binding_json: attested.binding_json,
+            binding,
+        }))
+    }
+
+    /// Fetch and verify the Service HostBinding with a fresh CSPRNG 64-hex nonce at `now`.
+    pub async fn service_host_binding_attested_at(
+        &self,
+        service_id: &str,
+        host_id: &str,
+        now: u64,
+    ) -> Result<Option<VerifiedServiceHostBindingAttestation>, ChainSdkError> {
+        let nonce = crate::attestation::fresh_hex_attestation_nonce()?;
+        self.service_host_binding_attested_with_nonce_at(service_id, host_id, &nonce, now)
+            .await
+    }
+
+    /// Fetch and verify the Service HostBinding with a fresh 64-hex nonce at the local wall clock.
+    ///
+    /// Prefer [`Self::service_host_binding_attested_at`] when the caller owns one consistent
+    /// trusted time for a multi-read gate.
+    pub async fn service_host_binding_attested(
+        &self,
+        service_id: &str,
+        host_id: &str,
+    ) -> Result<Option<VerifiedServiceHostBindingAttestation>, ChainSdkError> {
+        self.service_host_binding_attested_at(service_id, host_id, now_unix())
             .await
     }
 
@@ -425,6 +638,14 @@ fn validate_anchor_id(anchor_id: &str) -> Result<(), ChainSdkError> {
     Ok(())
 }
 
+fn validate_host_id(host_id: &str) -> Result<(), ChainSdkError> {
+    did_sdk::host::validate_host_id_shape(host_id).map_err(|error| {
+        ChainSdkError::InvalidArgument(format!(
+            "host_id must be a valid Ed25519 did:key HostID: {error}"
+        ))
+    })
+}
+
 fn verify_person_provider_at(
     roots: &AnchorProofRoots,
     provider_id: &str,
@@ -441,6 +662,46 @@ fn verify_person_provider_at(
     crate::attestation::verify_attested_person_provider_at(
         attested,
         Some(provider_id),
+        nonce,
+        &attested.proof.signer,
+        now,
+    )
+}
+
+fn verify_service_identity_at(
+    roots: &AnchorProofRoots,
+    service_id: &str,
+    nonce: &str,
+    attested: &AttestedService,
+    now: u64,
+) -> Result<ServiceIdentity, ChainSdkError> {
+    if !roots.contains(&attested.proof.signer) {
+        return Err(ChainSdkError::AttestationInvalid(
+            "service identity attestation signer is not a trusted chain-owner AnchorProof root"
+                .into(),
+        ));
+    }
+    crate::verify_attested_service_at(attested, service_id, nonce, &attested.proof.signer, now)
+}
+
+fn verify_service_host_binding_at(
+    roots: &AnchorProofRoots,
+    service_id: &str,
+    host_id: &str,
+    nonce: &str,
+    attested: &AttestedServiceHostBinding,
+    now: u64,
+) -> Result<ServiceHostBindingEvidence, ChainSdkError> {
+    if !roots.contains(&attested.proof.signer) {
+        return Err(ChainSdkError::AttestationInvalid(
+            "service host binding attestation signer is not a trusted chain-owner AnchorProof root"
+                .into(),
+        ));
+    }
+    crate::verify_attested_service_host_binding_ids_at(
+        attested,
+        service_id,
+        host_id,
         nonce,
         &attested.proof.signer,
         now,
